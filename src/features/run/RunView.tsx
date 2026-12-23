@@ -76,6 +76,7 @@ import {
   parsePluginLogFiles,
   pluginOwnerFromConfig,
   runExecutors,
+  usePaneShown,
   useRunExecutors,
 } from "@/workbench/contributions";
 import { ContributedToolbar } from "@/workbench/ContributedToolbar";
@@ -822,6 +823,7 @@ function PluginLogTailPane({
   module?: string | null;
   container?: string | null;
 }) {
+  const shown = usePaneShown();
   const model = useMemo(() => new ConsoleModel(), []);
   const [version, setVersion] = useState(0);
   const [exists, setExists] = useState(true);
@@ -829,6 +831,7 @@ function PluginLogTailPane({
   const offsetRef = useRef(0);
 
   useEffect(() => {
+    if (!shown) return;
     let cancelled = false;
     const poll = async () => {
       if (!isTauri()) return;
@@ -861,7 +864,7 @@ function PluginLogTailPane({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [pluginId, path, running, model]);
+  }, [pluginId, path, running, model, shown]);
 
   return (
     <>

@@ -32,8 +32,10 @@ import { wildcardMatch } from "@/platform/fileTypes";
 import { CSS_TAGS } from "./cssTags";
 import { JS_TAGS } from "./jsTags";
 import { literalBounds } from "./javaLiterals";
-import { rustMacro, rustSelf } from "./highlight";
+import { jsonBraces, jsonBrackets, jsonColon, jsonComma, jsonPropertyKey, rustMacro, rustSelf } from "./highlight";
+import { jsonEscapes } from "./jsonEscapes";
 import { docCommentTags } from "./docCommentTags";
+import { SCRIPT_RANGE_LANGUAGES, inScriptRange, scriptRangesField } from "./scriptRanges";
 import { COMMENT_HOSTS, withCommentInjections } from "./commentHosts";
 import type { FencedCodeMode } from "./markdown";
 import { sqlEditorLanguage } from "../../sqlEditorLanguage";
@@ -590,6 +592,13 @@ const EXTRA_TAGS: Record<string, Parameters<typeof styleTags>[0]> = {
   JSX: JS_TAGS,
   TSX: JS_TAGS,
   Java: JAVA_TAGS,
+  JSON: {
+    "{ }": jsonBraces,
+    "[ ]": jsonBrackets,
+    ":": jsonColon,
+    ",": jsonComma,
+    PropertyName: jsonPropertyKey,
+  },
   // CLion colours `this` as a keyword, RustRover `self`.
   "C++": { this: t.keyword },
   Rust: {
@@ -812,6 +821,7 @@ const EXTRA_SUPPORT: Record<string, Extension[]> = {
   C: [caseBodyIndent],
   "C++": [...cppAccessSpecifierIndent, caseBodyIndent],
   PHP: [caseBodyIndent],
+  JSON: [jsonEscapes],
   Kotlin: [kotlinContinuation],
 };
 
@@ -959,6 +969,25 @@ export function fallbackIndent(language?: string): Extension {
   });
 }
 
+/**
+ * The language data at a position. In a page that embeds a script language (CFML), the line comment
+ * and `/* *\/` belong to the script ranges and the block comment of the definition to the markup,
+ * where a line comment would print on the page.
+ */
+function scriptAwareData(
+  lang: string | undefined,
+  info: LanguageInfo | undefined,
+  data: Record<string, unknown>,
+): (state: EditorState, pos: number) => readonly Record<string, unknown>[] {
+  if (!lang || !SCRIPT_RANGE_LANGUAGES.has(lang) || !info?.lineComment || !info.blockComment) return () => [data];
+  const script = { ...data, commentTokens: { line: info.lineComment, block: { open: "/*", close: "*/" } } };
+  const markup = {
+    ...data,
+    commentTokens: { block: { open: info.blockComment[0], close: info.blockComment[1] } },
+  };
+  return (state, pos) => [inScriptRange(state, pos) ? script : markup];
+}
+
 /** Comment tokens and fallback indentation from the backend definition, below the mode's own data. */
 export function commentTokens(info: LanguageInfo | undefined, language = info?.id, path?: string): Extension {
   const lang = language ?? info?.id;
@@ -975,7 +1004,8 @@ export function commentTokens(info: LanguageInfo | undefined, language = info?.i
     data.commentTokens = tokens;
   }
   if (needsIndent) data.indentOnInput = /^\s*[}\])]$/;
-  const out: Extension[] = [Prec.lowest(EditorState.languageData.of(() => [data]))];
+  const out: Extension[] = [Prec.lowest(EditorState.languageData.of(scriptAwareData(lang, info, data)))];
+  if (hasComments && lang && SCRIPT_RANGE_LANGUAGES.has(lang)) out.push(scriptRangesField);
   if (needsIndent) out.push(Prec.lowest(fallbackIndent(lang)));
   return out;
 }

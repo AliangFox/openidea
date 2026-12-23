@@ -11,20 +11,30 @@ import {
   autocompletion,
   closeCompletion,
   completeFromList,
+  CompletionContext,
   completionStatus,
   currentCompletions,
   moveCompletionSelection,
   pickedCompletion,
   selectedCompletion,
+  selectedCompletionIndex,
   startCompletion,
   type Completion,
-  type CompletionContext,
   type CompletionInfo,
   type CompletionResult,
   type CompletionSource,
 } from "@codemirror/autocomplete";
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Text } from "@codemirror/state";
+import {
+  ChangeSet,
+  EditorSelection,
+  EditorState,
+  Prec,
+  StateEffect,
+  StateField,
+  Transaction,
+  type Text,
+} from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
 import {
   EditorView,
@@ -45,6 +55,8 @@ import {
   type Markup,
   type RequestId,
 } from "@/platform/ipc";
+import { getContext, setContext } from "@/platform/context";
+import { bindingsFor } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
 import {
   completionSymbolKind,
@@ -65,7 +77,7 @@ import { iconNode } from "@/ui/iconNode";
 import { parameterInfoOrLeave, triggerSignatureHelp } from "./signature";
 import { featureBackoff } from "./availability";
 import { pathCompletionSource, pathContext, pathLike } from "./fileReferences";
-import { cssVariablePrefix, cssVariableSource, STYLESHEETS, type VariableOption } from "./cssVariables";
+import { cssVariablePrefixAt, cssVariableSource, type VariableOption } from "./cssVariables";
 import { javaDeclarationAt, variableNameSource } from "./variableNames";
 import { editorPrefs } from "@/platform/editorSettings";
 import { tx } from "@/platform/i18n";
@@ -341,6 +353,25 @@ function insideLabeledStatement(doc: Text, pos: number): boolean {
   return false;
 }
 
+/** Documents of recent states, oldest first, each with the changes that lead to the next one. */
+const HISTORY = 64;
+export const recentChanges = StateField.define<readonly { doc: Text; changes: ChangeSet }[]>({
+  create: () => [],
+  update(value, tr) {
+    if (!tr.docChanged) return value;
+    return [...value.slice(1 - HISTORY), { doc: tr.startState.doc, changes: tr.changes }];
+  },
+});
+
+/** The changes from `doc` (an earlier document of this editor) to the current one, or null when unknown. */
+export function changesSince(state: EditorState, doc: Text): ChangeSet | null {
+  if (doc === state.doc) return ChangeSet.empty(doc.length);
+  const history = state.field(recentChanges, false) ?? [];
+  const from = history.findIndex((h) => h.doc === doc);
+  if (from < 0) return null;
+  return history.slice(from + 1).reduce((all, h) => all.compose(h.changes), history[from]!.changes);
+}
+
 /** ↵ (`insert`) or ⇥ (`replace`: also overwrites the rest of the identifier). */
 export function applyLspCompletion(
   view: EditorView,
@@ -354,11 +385,16 @@ export function applyLspCompletion(
   const item = completion.resolved ?? resolvedItems.get(completion.lsp) ?? completion.lsp;
   const state = view.state;
   const delta = to - req.pos;
+  // Edits since the request, wherever they are (an import added above, text typed at the caret);
+  // without the history, everything typed since is taken to be at the caret.
+  const since = changesSince(state, req.text);
   const mapOld = (offset: number, assoc = 1) =>
-    Math.max(
-      0,
-      Math.min(state.doc.length, offset < req.pos || (offset === req.pos && assoc < 0) ? offset : offset + delta),
-    );
+    since
+      ? since.mapPos(Math.min(offset, req.text.length), assoc)
+      : Math.max(
+          0,
+          Math.min(state.doc.length, offset < req.pos || (offset === req.pos && assoc < 0) ? offset : offset + delta),
+        );
 
   let start = from;
   let end = to;
@@ -851,17 +887,9 @@ function cancelInflight() {
   inflight = null;
 }
 
-/** Inside a stylesheet's `var(`, where `cssVariableSource` lists the project's custom properties instead of the server or the document's words. */
-function inVarCall(ctx: CompletionContext): boolean {
-  const language = ctx.state.facet(lspDoc)?.language ?? "";
-  if (!STYLESHEETS.has(language) || !isTauri()) return false;
-  const line = ctx.state.doc.lineAt(ctx.pos);
-  return cssVariablePrefix(line.text.slice(0, ctx.pos - line.from)) !== null;
-}
-
 /** Language-data completion sources (keywords etc.), used when no server answers. */
 async function fallback(ctx: CompletionContext): Promise<CompletionResult | null> {
-  if (inVarCall(ctx)) return null;
+  if (cssVariablePrefixAt(ctx) !== null) return null;
   const sources = ctx.state.languageDataAt<CompletionSource | readonly (string | Completion)[]>(
     "autocomplete",
     ctx.pos,
@@ -957,10 +985,18 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
   ctx.addEventListener("abort", () => {
     if (inflight === id) cancelInflight();
   });
+  // The server answers from the document as synced when the request goes out, which may
+  // already hold edits made since this source was asked (an import added above the caret).
+  let sent = { text: ctx.state.doc, pos: ctx.pos };
   let list;
   try {
     list = await lspRequest(
-      () => commands.lspCompletion(id, doc.doc, offsetToPos(ctx.state.doc, ctx.pos), trigger),
+      () => {
+        const now = ctx.view?.state;
+        const since = now ? changesSince(now, ctx.state.doc) : null;
+        if (now && since) sent = { text: now.doc, pos: since.mapPos(ctx.pos, 1) };
+        return commands.lspCompletion(id, doc.doc, offsetToPos(sent.text, sent.pos), trigger);
+      },
       () => inflight === id,
     );
     completionBackoff.clear(doc.doc);
@@ -978,7 +1014,8 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
   // Tailwind's replace range covers the whole class (`items-c`) while our word is
   // only the `c` after the hyphen; CodeMirror matches a one-character pattern only
   // at the start of a label, so filtering on `c` drops `items-center`.
-  const completionFrom = serverTokenStart(list.items, ctx.state.doc, ctx.pos, wordFrom) ?? wordFrom;
+  const completionFrom =
+    (sent.text === ctx.state.doc ? serverTokenStart(list.items, ctx.state.doc, ctx.pos, wordFrom) : null) ?? wordFrom;
   const typed = ctx.state.sliceDoc(completionFrom, ctx.pos);
   let lower: ReadonlySet<CompletionItem> = new Set();
   if (smart) {
@@ -1012,8 +1049,8 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     path: doc.path,
     language: doc.uiMode,
     languageId: doc.language,
-    pos: ctx.pos,
-    text: ctx.state.doc,
+    pos: sent.pos,
+    text: sent.text,
   };
   const prefs = editorPrefs().completion;
   let items = withoutDuplicates(
@@ -1021,7 +1058,7 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
       ? list.items.filter((it) => matchesCase(it.filterText ?? it.label, typed, prefs.caseSensitivity))
       : list.items,
   );
-  if (inVarCall(ctx)) items = items.filter((it) => !it.label.startsWith("--"));
+  if (cssVariablePrefixAt(ctx) !== null) items = items.filter((it) => !it.label.startsWith("--"));
   const pruned = pruneItems(items, typed);
   items = [...pruned.items];
   // A server snippet named like a keyword it also lists (jdtls `interface`, `class`, `enum` declaration
@@ -1035,7 +1072,7 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     const names = new Set(own?.options.map((o) => o.label));
     if (names.size) items = items.filter((it) => it.kind !== "snippet" || !names.has(it.label));
   }
-  return {
+  const result: CompletionResult = {
     from: completionFrom,
     options: items.map((item) => {
       const option = makeCompletion(item, req);
@@ -1045,11 +1082,82 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     }),
     // "All letters" must re-check case on every keystroke; Smart Type resolved only what matched the typed letters.
     validFor:
-      list.isIncomplete || (prefs.matchCase && prefs.caseSensitivity === "all") || (smart && typed)
+      (prefs.matchCase && prefs.caseSensitivity === "all") || (smart && typed)
         ? undefined
         : completionValidFor(items, pruned.prunedBy),
     filter: true,
   };
+  if (list.isIncomplete && result.validFor) incompleteResults.add(result);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Incomplete lists
+
+/**
+ * Lists the server marked incomplete (kotlin-lsp and basedpyright always do, jdtls for a short
+ * prefix). Typing on in the word filters the list on screen at once and asks the server again for
+ * what is typed by then; its answer replaces the list. Without this, every answer that arrives after
+ * the next keystroke is dropped and asked for again, and nothing shows until typing pauses.
+ */
+const incompleteResults = new WeakSet<CompletionResult>();
+
+/** The server asked again for one document and caret; `fresh` holds its answer until the list takes it. */
+interface Refresh {
+  doc: Text;
+  pos: number;
+  fresh?: CompletionResult;
+}
+
+const refreshes = new WeakMap<EditorView, Refresh>();
+
+function refreshing(
+  result: CompletionResult,
+  view: EditorView,
+  explicit: boolean,
+  source: CompletionSource,
+): CompletionResult {
+  const { update } = result;
+  return {
+    ...result,
+    update: (current, from, to, ctx) => {
+      const refresh = refreshes.get(view);
+      if (refresh?.fresh && refresh.doc === ctx.state.doc && refresh.pos === ctx.pos) {
+        const { fresh } = refresh;
+        refresh.fresh = undefined;
+        return fresh;
+      }
+      const next = update?.(current, from, to, ctx);
+      if (!next) return null;
+      setTimeout(() => askAgain(view, explicit, source), 0);
+      return refreshing(next, view, explicit, source);
+    },
+  };
+}
+
+/** Asks the server again for the editor's current text, unless already asked for it. */
+function askAgain(view: EditorView, explicit: boolean, source: CompletionSource) {
+  const { state } = view;
+  const pos = state.selection.main.head;
+  const asked = refreshes.get(view);
+  if (asked && asked.doc === state.doc && asked.pos === pos) return;
+  if (!completionStatus(state)) return;
+  const refresh: Refresh = { doc: state.doc, pos };
+  refreshes.set(view, refresh);
+  const current = () =>
+    refreshes.get(view) === refresh && view.state.doc === refresh.doc && view.state.selection.main.head === pos;
+  void Promise.resolve(source(new CompletionContext(state, pos, explicit, view))).then(
+    (result) => {
+      // A newer keystroke asks again; a lookup the user moved through keeps its selection; a failed
+      // request keeps the list on screen.
+      if (!result || !current() || !view.dom.isConnected || view.composing) return;
+      if (!completionStatus(view.state) || (selectedCompletionIndex(view.state) ?? 0) > 0) return;
+      refresh.fresh = result;
+      // A typing transaction with no change makes the list consult `update`, which hands it over.
+      view.dispatch({ annotations: [Transaction.userEvent.of("input.type"), Transaction.addToHistory.of(false)] });
+    },
+    () => {},
+  );
 }
 
 /**
@@ -1356,7 +1464,7 @@ function inEmbedded(ctx: CompletionContext): boolean {
 
 /** Show suggestions as you type: sources only answer explicit requests when it is off. */
 function gated(source: CompletionSource, exact = false): CompletionSource {
-  return (ctx) => {
+  const gatedSelf: CompletionSource = (ctx) => {
     if (ctx.explicit && ctx.view) explicitLookups.add(ctx.view);
     if (ctx.state.field(smartLookup, false) && source !== claimingLspSource) return null;
     const only = exclusiveSource(ctx);
@@ -1368,8 +1476,14 @@ function gated(source: CompletionSource, exact = false): CompletionSource {
     if (!ctx.explicit && (!editorPrefs().completion.autoPopup || inplaceRenameActive(ctx.state))) return null;
     const sort = editorPrefs().completion.sortAlphabetically ? sortAlphabetically : sortByNearest;
     if (source === contributedSource) return contributedItems(ctx, exact, sort);
-    return Promise.resolve(source(ctx)).then((r) => r && sort(r, ctx.state.sliceDoc(r.from, r.to ?? ctx.pos)));
+    return Promise.resolve(source(ctx)).then((r) => {
+      if (!r) return r;
+      const sorted = sort(r, ctx.state.sliceDoc(r.from, r.to ?? ctx.pos));
+      if (!incompleteResults.has(r)) return sorted;
+      return ctx.view ? refreshing(sorted, ctx.view, ctx.explicit, gatedSelf) : { ...sorted, update: undefined };
+    });
   };
+  return gatedSelf;
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,6 +1553,27 @@ export function moveLookup(view: EditorView, forward: boolean): boolean {
   return moveCompletionSelection(forward)(view);
 }
 
+/** Inserts the selected item over the rest of the identifier at the caret. */
+export function chooseLookupItemReplace(view: EditorView): boolean {
+  replaceMode = true;
+  try {
+    return acceptCompletion(view);
+  } finally {
+    replaceMode = false;
+  }
+}
+
+export const REPLACE_ACTION = "editor.chooseLookupItemReplace";
+/** Context key: the focused editor shows a completion lookup. */
+export const LOOKUP_VISIBLE = "lookupVisible";
+
+/** The dispatcher leaves Tab to the lookup, which may decline it (see the Tab binding below). */
+export const lookupTabClaim = (e: KeyboardEvent, stroke: string): boolean =>
+  stroke === "Tab" &&
+  getContext()[LOOKUP_VISIBLE] === true &&
+  e.target instanceof Element &&
+  !!e.target.closest(".cm-editor");
+
 /** IDEA inserts a sole candidate right away on explicit invocation (Code Completion › Automatically insert single suggestions). */
 const AUTO_INSERT_DELAY = 80; // past CodeMirror's interactionDelay
 
@@ -1450,6 +1585,7 @@ const lookupTracker = ViewPlugin.fromClass(
       const status = completionStatus(u.state);
       const prev = this.prev;
       this.prev = status;
+      if ((status === "active") !== (prev === "active")) setContext(LOOKUP_VISIBLE, status === "active");
       if (status === prev && status !== "active") return;
       const view = this.view;
       if (status === null) {
@@ -1484,6 +1620,9 @@ const lookupTracker = ViewPlugin.fromClass(
           }, AUTO_INSERT_DELAY);
         }
       }
+    }
+    destroy() {
+      if (this.prev === "active") setContext(LOOKUP_VISIBLE, false);
     }
   },
 );
@@ -1666,6 +1805,7 @@ export function completionExtension() {
     }),
     completionPopup,
     lookupTracker,
+    recentChanges,
     serverInsertAt,
     caretAfterServerInsert,
     applyServerInsertMirror,
@@ -1677,13 +1817,8 @@ export function completionExtension() {
         {
           key: "Tab",
           run: (view) => {
-            if (completionStatus(view.state) !== "active") return false;
-            replaceMode = true;
-            try {
-              if (acceptCompletion(view)) return true;
-            } finally {
-              replaceMode = false;
-            }
+            if (completionStatus(view.state) !== "active" || !bindingsFor(REPLACE_ACTION).includes("Tab")) return false;
+            if (chooseLookupItemReplace(view)) return true;
             // A lookup that typing opened, refused only by CodeMirror's interactionDelay: close it so Tab
             // does what it does without one (expand a template, move to a field) instead of inserting
             // a tab. A lookup the user requested or navigated keeps Tab.
