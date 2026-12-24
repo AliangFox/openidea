@@ -4,6 +4,7 @@
  * Pure functions.
  */
 import type {
+  DbCheckInfo,
   DbColumnInfo,
   DbDriver,
   DbForeignKey,
@@ -86,6 +87,21 @@ export function reference(driver: DbDriver, o: DbObjectRef): string {
   return o.kind === "column" && o.column ? `${q}.${ident(driver, o.column)}` : q;
 }
 
+/** Copy Reference of a column: catalog.schema.table.column with an attached catalog, else the tree's reference. */
+export function columnReference(
+  driver: DbDriver,
+  schema: string,
+  table: string,
+  column: string,
+  catalog?: string,
+): string {
+  if (!catalog) return reference(driver, { kind: "column", schema, name: table, column });
+  return [catalog, schema, table, column]
+    .filter((part) => part !== "")
+    .map((part) => quoteIdent(driver, part))
+    .join(".");
+}
+
 /** Snowflake has no indexes or triggers. */
 const exists = (driver: DbDriver, o: DbObjectRef) =>
   driver !== "snowflake" || (o.kind !== "index" && o.kind !== "trigger");
@@ -98,9 +114,16 @@ export const canRename = (driver: DbDriver, o: DbObjectRef) =>
     (o.kind === "index" && driver === "postgres") ||
     (o.kind === "schema" && (driver === "postgres" || driver === "snowflake")));
 
+/** SQL Server renames with `sp_rename`, which takes the old name as a string and a bare new one. */
+const spRename = (name: string, to: string, kind?: string) =>
+  `exec sp_rename N${literal(name)}, N${literal(to)}${kind ? `, N${literal(kind)}` : ""};`;
+
 /** The statement renaming `o` to `to`. */
 export function renameSql(driver: DbDriver, o: DbObjectRef, to: string): string {
   const q = qualifiedName(driver, o.schema, o.name);
+  // T-SQL has no ALTER … RENAME; `canRename` allows tables, views and columns here.
+  if (driver === "sqlServer")
+    return o.kind === "column" ? spRename(`${q}.${ident(driver, o.column ?? "")}`, to, "COLUMN") : spRename(q, to);
   switch (o.kind) {
     case "schema":
       return `alter schema ${ident(driver, o.name)} rename to ${ident(driver, to)};`;
@@ -458,6 +481,8 @@ export interface KeySupport {
   index: boolean;
   /** Foreign keys. */
   foreignKey: boolean;
+  /** Check constraints. */
+  check: boolean;
 }
 
 export function keySupport(driver: DbDriver): KeySupport {
@@ -466,15 +491,15 @@ export function keySupport(driver: DbDriver): KeySupport {
     case "mysql":
     case "sqlServer":
     case "oracle":
-      return { primaryKey: true, uniqueKey: true, index: true, foreignKey: true };
+      return { primaryKey: true, uniqueKey: true, index: true, foreignKey: true, check: true };
     // SQLite's ALTER TABLE adds and drops no constraint (that takes rebuilding the table); a unique index does a unique key's work.
     case "sqlite":
-      return { primaryKey: false, uniqueKey: false, index: true, foreignKey: false };
+      return { primaryKey: false, uniqueKey: false, index: true, foreignKey: false, check: false };
     // Snowflake has no indexes, and its unique and foreign keys (not enforced) are not read back.
     case "snowflake":
-      return { primaryKey: true, uniqueKey: false, index: false, foreignKey: false };
+      return { primaryKey: true, uniqueKey: false, index: false, foreignKey: false, check: false };
     default:
-      return { primaryKey: false, uniqueKey: false, index: false, foreignKey: false };
+      return { primaryKey: false, uniqueKey: false, index: false, foreignKey: false, check: false };
   }
 }
 
@@ -684,18 +709,36 @@ export function dropForeignKeySql(driver: DbDriver, schema: string, table: strin
   return `alter table ${qualifiedName(driver, schema, table)} drop ${what} ${ident(driver, name)};`;
 }
 
-/** The keys and indexes Modify Table edits: the primary key's constraint name, the unique keys, indexes and foreign keys. */
+/**
+ * A check constraint of the Modify Table dialog; `original` is the one it started as (absent: new).
+ * An existing one is kept or dropped, not edited, as an index is.
+ */
+export interface CheckDraft {
+  key: number;
+  original: DbCheckInfo | null;
+  name: string;
+  /** The condition, with or without parentheses around it. */
+  expression: string;
+  dropped: boolean;
+}
+
+export function checkDraftOf(c: DbCheckInfo, key: number): CheckDraft {
+  return { key, original: c, name: c.name, expression: c.expression, dropped: false };
+}
+
+/** The keys and indexes Modify Table edits: the primary key's constraint name, the unique keys, indexes, foreign keys and checks. */
 export interface KeyEdits {
   /** The primary key's index, named as its constraint (PostgreSQL, SQL Server drop it by that name). */
   primaryKeyName?: string;
   indexes: readonly IndexDraft[];
   foreignKeys?: readonly ForeignKeyDraft[];
+  checks?: readonly CheckDraft[];
 }
 
 /**
  * The statements dropping (`drops`, run before the column changes) and adding (`adds`, run
- * after them, with the columns' new names) the primary key, unique keys, indexes and foreign keys
- * of `table`. A changed primary key is dropped and added again. Foreign keys are dropped first and
+ * after them, with the columns' new names) the primary key, unique keys, indexes, checks and foreign
+ * keys of `table`. A changed primary key is dropped and added again. Foreign keys are dropped first and
  * added last, as one may reference a key of the same table.
  */
 function keySql(
@@ -712,6 +755,9 @@ function keySql(
   const foreignKeys = support.foreignKey ? (keys.foreignKeys ?? []) : [];
   for (const d of foreignKeys)
     if (d.original?.name && d.dropped) drops.push(dropForeignKeySql(driver, schema, table, d.original.name));
+  const checks = support.check ? (keys.checks ?? []) : [];
+  for (const d of checks)
+    if (d.original && d.dropped) drops.push(`alter table ${q} drop constraint ${ident(driver, d.original.name)};`);
   const pk = columns.filter((c) => c.primaryKey && !c.dropped && c.name.trim()).map((c) => c.name.trim());
   if (canChangePrimaryKey(driver, columns, keys.primaryKeyName) && primaryKeyChanged(columns)) {
     if (columns.some((c) => c.original?.primaryKey))
@@ -750,6 +796,10 @@ function keySql(
         : `alter table ${q} add constraint ${ident(driver, d.name.trim())} unique (${columnList(driver, d.columns)});`,
     );
   }
+  for (const d of checks) {
+    if (d.original || d.dropped || !d.name.trim() || !d.expression.trim()) continue;
+    adds.push(`alter table ${q} add constraint ${ident(driver, d.name.trim())} check (${d.expression.trim()});`);
+  }
   for (const d of foreignKeys) {
     const complete =
       d.name.trim() &&
@@ -763,17 +813,19 @@ function keySql(
   return { drops, adds };
 }
 
-/** The unique keys, indexes and foreign keys added with New › Table, after its `create table`. */
+/** The unique keys, indexes, checks and foreign keys added with New › Table, after its `create table`. */
 export function createTableKeySql(
   driver: DbDriver,
   schema: string,
   name: string,
   indexes: readonly IndexDraft[],
   foreignKeys: readonly ForeignKeyDraft[] = [],
+  checks: readonly CheckDraft[] = [],
 ): string[] {
   return keySql(driver, schema, name, [], {
     indexes: indexes.filter((d) => !d.original),
     foreignKeys: foreignKeys.filter((d) => !d.original),
+    checks: checks.filter((d) => !d.original),
   }).adds;
 }
 
@@ -887,7 +939,8 @@ function propertySql(
  * The statements turning the table `table` into `name` with `columns`
  * (Modify Table): renames, added / dropped columns, and — PostgreSQL / MySQL /
  * Oracle / Snowflake — type, nullability, default and comment changes, and the table's comment;
- * with `keys`, the primary key, unique keys, indexes and foreign keys (see `keySupport`); with `properties`,
+ * SQL Server takes a type change (which carries the column's nullability) and a column's first default;
+ * with `keys`, the primary key, unique keys, indexes, checks and foreign keys (see `keySupport`); with `properties`,
  * the owner, tablespace, storage options and persistence (see `propertySupport`).
  */
 export function alterTableSql(
@@ -913,7 +966,10 @@ export function alterTableSql(
         out.push(
           driver === "oracle"
             ? `alter table ${q()} add (${columnDefinition(driver, c)});`
-            : `alter table ${q()} add column ${columnDefinition(driver, c)};`,
+            : // T-SQL's ALTER TABLE ADD takes the definition without the COLUMN keyword.
+              driver === "sqlServer"
+              ? `alter table ${q()} add ${columnDefinition(driver, c)};`
+              : `alter table ${q()} add column ${columnDefinition(driver, c)};`,
         );
       }
       continue;
@@ -950,6 +1006,21 @@ export function alterTableSql(
         );
       }
       if (renamed) out.push(`alter table ${q()} rename column ${col} to ${ident(driver, c.name)};`);
+      continue;
+    }
+    if (driver === "sqlServer") {
+      if (renamed) out.push(spRename(`${q()}.${ident(driver, o.name)}`, c.name, "COLUMN"));
+      const col = ident(driver, renamed ? c.name : o.name);
+      const type = c.dataType.trim();
+      // T-SQL's ALTER COLUMN restates the type, and makes the column nullable when NULL / NOT NULL
+      // is left out, so both go in one statement. A nullability change alone has no type to
+      // restate: `INFORMATION_SCHEMA.COLUMNS` reports `varchar` for a `varchar(20)` column.
+      if (type && type !== o.dataType)
+        out.push(`alter table ${q()} alter column ${col} ${type} ${c.notNull ? "not null" : "null"};`);
+      // A default is a constraint of its own here, named by the server when the statement doesn't;
+      // introspection doesn't read that name back, so only a column's first default can be written.
+      if (c.default.trim() && !(o.default ?? "").trim())
+        out.push(`alter table ${q()} add default ${c.default.trim()} for ${col};`);
       continue;
     }
     if (renamed) out.push(`alter table ${q()} rename column ${ident(driver, o.name)} to ${ident(driver, c.name)};`);

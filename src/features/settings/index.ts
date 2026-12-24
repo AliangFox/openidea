@@ -13,6 +13,7 @@
  * global layer only, which new projects inherit.
  */
 import { hasMachineRoute } from "@/platform/tauriCore";
+import { syncExternalDocsSettingsFromStorage } from "@/platform/externalDocsSettings";
 import { registerActions } from "@/platform/actions";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isWebMode } from "@/platform/webBridge";
@@ -50,6 +51,7 @@ import { showAssignShortcut, useAssignShortcut } from "./keymap/assignShortcutSt
 import { settingsSearchEntries } from "./searchIndex";
 import { activatePythonStatus } from "./languages/PythonStatus";
 import { activatePhpStatus } from "./languages/PhpStatus";
+import { activateJsonSchemaStatus } from "./languages/JsonSchemaStatus";
 import { trackIconThemePages } from "./iconThemePages";
 
 export { activateSettingsWindow };
@@ -79,9 +81,11 @@ export function activate(): () => void {
   const disposers = [
     trackRuntimeSettings({ probeSystemHotkeys: true }),
     startSettingsWarnings(),
+    syncExternalDocsSettingsFromStorage(),
     trackIconThemePages(),
     activatePythonStatus(),
     activatePhpStatus(),
+    activateJsonSchemaStatus(),
     unloadBuiltinPages,
     registerOverlay({ id: "settings.dialog", component: LazySettingsDialog }),
     registerOverlay({ id: "settings.projectStructure", component: LazyProjectStructureDialog }),

@@ -94,6 +94,8 @@ export interface CommitState extends CommitAuthorDetails {
   historyTick: number;
   checkResult: (CommitCheckRun & { stale?: boolean }) | null;
   operation: "commit" | "check" | null;
+  /** Updating inclusion after a gutter commit must not switch the Commit window's draft. */
+  committingHunk: boolean;
   tab: CommitTab;
   /** Change list of the selected tree node (list actions without an argument). */
   selectedList: string | null;
@@ -144,6 +146,7 @@ export const useCommit = create<CommitState>(() => ({
   historyTick: 0,
   checkResult: null,
   operation: null,
+  committingHunk: false,
   tab: "changes",
   selectedList: null,
   selectedShelf: null,
@@ -607,8 +610,8 @@ export function messageAfterCommit(committed: string, clear: boolean): string {
 }
 
 export function captureCommitDraft() {
-  const { message, messageChangelist: list } = useCommit.getState();
-  return { root: useVcs.getState().root, list, message, text: draftText() };
+  const { message, messageChangelist: list, excludedHunks, excludedHunkLines } = useCommit.getState();
+  return { root: useVcs.getState().root, list, message, excludedHunks, excludedHunkLines, text: draftText() };
 }
 
 /** Takes the message from Undo Commit into the list receiving its restored changes. */
@@ -730,6 +733,7 @@ export function installCommitMessages(): () => void {
     };
   };
   const syncChangelist = () => {
+    if (useCommit.getState().committingHunk) return;
     const root = useVcs.getState().root;
     const list = includedChangelist();
     if (!root || list === useCommit.getState().messageChangelist) return;

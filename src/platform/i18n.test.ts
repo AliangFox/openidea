@@ -347,12 +347,15 @@ describe("catalogs", () => {
     "macOS",
     // GitHub's product name, the title of its tool window.
     "GitHub Actions",
+    "EditorConfig",
     "Visual Studio",
     // The version control system's name, and a property name as a field's placeholder.
     "Subversion",
     "svn:ignore",
     "Flutter DevTools",
     "openidea-pair:…",
+    // The framework's name, as a live template group.
+    "Django",
     // The package index's name, as a project link in the Python Packages tool window.
     "PyPI",
     // Pub / Flutter command names on the pubspec.yaml banner.
@@ -415,6 +418,8 @@ describe("catalogs", () => {
     "INSERT",
     "pg_restore",
     "psql",
+    "JavaDoc",
+    "Markdown",
     "JavaScript",
     "TypeScript",
     "Vue Router",
@@ -432,6 +437,8 @@ describe("catalogs", () => {
     "HTML",
     "CSS",
     "JSON",
+    "JSON Schema",
+    "JSON Schema URL",
     "YAML",
     "XML",
     "Maven",

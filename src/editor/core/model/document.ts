@@ -10,16 +10,15 @@ import {
   type StateEffect,
   type Text,
 } from "@codemirror/state";
+import { isolateHistory } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import type { LanguageDescription, LanguageSupport } from "@codemirror/language";
-import { create } from "zustand";
 import type { EditorConfigProps } from "@/bindings";
 import type {
   DocId,
   DocumentInfo,
   EditorSettings,
   FileSettings,
-  LineEnding,
   OutlineItem,
   Settings,
   SyntaxHighlights,
@@ -38,6 +37,7 @@ import {
   type EditorDocContext,
 } from "@/editor/api";
 import { onPhoneReconnect, usePhoneRecovery } from "@/phone/session";
+import { isCustomFileType, onCustomFileTypesChange } from "@/platform/customFileTypes";
 import { inLinkedModule, useProjectRoots } from "@/platform/projectRoots";
 import { isUntitledUri, isVirtualUri } from "@/platform/virtualDocs";
 import { DocSync, type Scheduler, frameScheduler } from "../sync/DocSync";
@@ -46,6 +46,7 @@ import {
   findLanguageDescription,
   languageInfo,
   loadLanguageInfos,
+  refreshLanguageInfos,
   loadSupport,
   loadedSupport,
   commentTokens,
@@ -78,6 +79,10 @@ import type { EditorSlot } from "./slot";
 import { tx } from "@/platform/i18n";
 import { logError } from "@/platform/errorLog";
 import { WorkspaceHistory } from "./workspaceHistory";
+import { useDocMeta, useOutline, type Banner, type DocMeta } from "./docMeta";
+
+export type { DocMeta } from "./docMeta";
+export { useDocMeta, useOutline } from "./docMeta";
 
 /**
  * Whether a comment fold is the file header (as opposed to a documentation
@@ -127,8 +132,6 @@ export function docCommentFolds(state: EditorState, info: LanguageInfo | undefin
   );
 }
 
-export type Banner = "binary" | "tooLarge" | "codeInsightDisabled" | "readOnly" | null;
-
 /** A view attached to a document outside the tab system (see `attachment.ts`). */
 export interface DocAttachmentTarget {
   /** Applies changes that are already in the model (another view / the backend). */
@@ -137,27 +140,6 @@ export interface DocAttachmentTarget {
   historyState?(): EditorState | null;
   adoptHistory?(state: EditorState): void;
 }
-
-export interface DocMeta {
-  doc: DocId;
-  path: string;
-  language: string;
-  uiMode: string | null;
-  encoding: string;
-  hasBom: boolean;
-  lineEnding: LineEnding;
-  readOnly: boolean;
-  dirty: boolean;
-  /** "Reload with Encoding" can re-decode this document's source bytes. */
-  canReloadEncoding: boolean;
-  banner: Banner;
-  indent: { tabSize: number; insertSpaces: boolean };
-}
-
-/** Reactive per-path document metadata (tabs, status bar, banners). */
-export const useDocMeta = create<Record<string, DocMeta>>(() => ({}));
-/** Outline per path for breadcrumbs (refreshed after edits settle). */
-export const useOutline = create<Record<string, OutlineItem[]>>(() => ({}));
 
 const REFRESH_DELAY = 450;
 /** Pacing of the re-asks when a plugin syntax provider missed the ask (#11157: empty answer kept forever). */
@@ -682,12 +664,17 @@ export class DocModel {
     this.changeCounter++;
     const prevOverLimit = this.overInsightLimit;
     const primary = this.primarySlot();
-    for (const s of this.slots)
-      s.applyExternal(cs, [remoteChange.of(true), Transaction.addToHistory.of(!grouped && s === primary)]);
+    const annotations = (undoable: boolean) => [
+      remoteChange.of(true),
+      Transaction.addToHistory.of(undoable),
+      // Its own Undo step: an edit right after it is not part of the reload.
+      isolateHistory.of("full"),
+    ];
+    for (const s of this.slots) s.applyExternal(cs, annotations(!grouped && s === primary));
     // Without a tab, the first attached view keeps backend edits (Replace in Files…) undoable.
     let first = !grouped && !primary;
     for (const a of this.attachments) {
-      a.applyExternal(cs, [remoteChange.of(true), Transaction.addToHistory.of(first)]);
+      a.applyExternal(cs, annotations(first));
       first = false;
     }
     this.syncSizeLimits(prevOverLimit);
@@ -700,6 +687,15 @@ export class DocModel {
    */
   setLanguage(language: string, ownUiMode: string | null = null) {
     if (this.closed || (language === this.meta.language && ownUiMode === this.ownUiMode)) return;
+    this.applyLanguage(language, ownUiMode);
+  }
+
+  /** The definition of a custom file type changed: the document of that type gets its new mode. */
+  customFileTypesChanged() {
+    if (!this.closed && isCustomFileType(this.meta.language)) this.applyLanguage(this.meta.language, this.ownUiMode);
+  }
+
+  private applyLanguage(language: string, ownUiMode: string | null) {
     this.info = languageInfo(language);
     this.ownUiMode = ownUiMode;
     const uiMode = ownUiMode ?? this.info?.uiMode ?? null;
@@ -1272,6 +1268,11 @@ export class DocumentManager {
       this.backend.onDirty((e) => this.deliver(e.doc, e.version, (m) => m.onBackendDirty(e))),
       useProjectRoots.subscribe(() => this.libraryChanged()),
       onLibraryRootsChanged(() => this.libraryChanged()),
+      onCustomFileTypesChange(() => {
+        void refreshLanguageInfos().then(() => {
+          for (const model of this.byId.values()) model.customFileTypesChanged();
+        });
+      }),
     );
     let prev = useEditorRegistry.getState().contributions;
     this.disposers.push(
