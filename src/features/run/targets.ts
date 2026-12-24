@@ -23,7 +23,9 @@ import { scanJvmTargets, simpleClassName, stripCommentsAndStrings } from "./jvmT
 import { escapeRegExp } from "./testing/rerun";
 import { pestFilter, phpunitArgs, phpunitFilter } from "./testing/phpunit";
 import { frameworkFor } from "./testing";
+import { blankSwift } from "./swiftSource";
 import {
+  railsTest,
   railsTestPattern,
   rubyHeredocLines,
   specExample,
@@ -451,20 +453,19 @@ function rubyTargets(lines: string[], specs: boolean): RunTarget[] {
       continue;
     }
     if (!owner?.test) continue;
-    const [, quote, literal = ""] = /^\s*test\s*\(?\s*(["'])((?:\\.|(?!\1)[^\\])+)\1/.exec(line) ?? [];
-    const description = literal.replace(quote === "'" ? /\\(['\\])/g : /\\(["'\\])/g, "$1");
-    const method =
-      /^\s*def\s+(test_\w*[?!]?)/.exec(line)?.[1] ?? description.replace(/\s+/g, "_").replace(/^(?=.)/, "test_");
-    if (method && method !== "test_") {
-      for (const f of frames) f.hasTests ||= f.group === undefined;
-      out.push({
-        line: i,
-        kind: "test",
-        name: `${fullName()}#${method}`,
-        path: [fullName(), method],
-        ...(description && { rubyTest: railsTestPattern(fullName(), description) }),
-      });
-    }
+    const test = railsTest(line);
+    const method = /^\s*def\s+(test_\w*[?!]?)/.exec(line)?.[1];
+    if (!test && (!method || method === "test_")) continue;
+    for (const f of frames) f.hasTests ||= f.group === undefined;
+    if (test === "unnamed") continue;
+    const name = test ? `test_${test.text.replace(/\s+/g, "_")}` : method!;
+    out.push({
+      line: i,
+      kind: "test",
+      name: `${fullName()}#${name}`,
+      path: [fullName(), name],
+      ...(test && { rubyTest: railsTestPattern(fullName(), test) }),
+    });
   }
   // A class or module that holds no tests is noise.
   return out
@@ -683,9 +684,9 @@ export function swiftTargets(content: string): RunTarget[] {
   let depth = 0;
   let testAttr = false;
   let suiteAttr = false;
-  content.split("\n").forEach((raw, i) => {
-    // Braces outside string literals and line comments decide nesting.
-    const line = raw.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/\/.*$/, "");
+  // Braces outside literals and comments decide nesting.
+  const lines = blankSwift(content).split("\n");
+  lines.forEach((line, i) => {
     if (/@Test\b/.test(line)) testAttr = true;
     if (/@Suite\b/.test(line)) suiteAttr = true;
     const type =
@@ -698,7 +699,8 @@ export function swiftTargets(content: string): RunTarget[] {
     } else if (func) {
       const owner = types[types.length - 1];
       const direct = owner ? depth === owner.depth + 1 : depth === 0;
-      const xctest = !!owner?.xctest && direct && /^test/.test(func[1]!) && /\(\s*\)/.test(line);
+      const xctest =
+        !!owner?.xctest && direct && /^test/.test(func[1]!) && /^\s*\)/.test(line.slice(func.index + func[0].length));
       if (direct && (testAttr || xctest)) {
         const path = [...types.map((t) => t.name), func[1]!];
         out.push({ line: i, kind: "test", name: path.join("."), path });

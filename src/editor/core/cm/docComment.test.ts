@@ -588,4 +588,73 @@ describe("Java documentation stub tags", () => {
     expect(javaDocTags("private int count = 0;")).toEqual([]);
     expect(javaDocTags("return foo(x);")).toEqual([]);
   });
+
+  it.each([
+    "RED(1),",
+    "RED(DEFAULT);",
+    'RED("", 0xff0000),',
+    "RED(Color.BLUE, null) {",
+    "@Deprecated RED(1),",
+    "PLUS((a, b) -> a + b),",
+    "PLUS(Integer::sum),",
+    "NAMES(new String[] {}, String[]::new),",
+    "BIG(x instanceof Foo, (byte) 1, -1),",
+    "LIST(new ArrayList<String>()),",
+  ])("reads the arguments of the enum constant %s as no parameters", (code) => {
+    expect(javaDocTags(code)).toEqual([]);
+  });
+
+  it.each([
+    ["App(Map<String, List<Integer>> m, int... rest) {", ["m", "rest"]],
+    ["App(String[] a, int b[], char[]c) {", ["a", "b", "c"]],
+    ["App(final Outer<T>.Inner x) {", ["x"]],
+    ["App(@Size(min = min(1, 2)) @NonNull String s) {", ["s"]],
+    ["App(@Parameter(content = @Content(schema = @Schema(type = min(1)))) String body) {", ["body"]],
+    ["App(String @Nullable [] a) {", ["a"]],
+    ["App(Map.@Nullable Entry<K, V> entry) {", ["entry"]],
+    ["App(java.util.List<?> list) throws IOException {", ["list"]],
+    ["App(int\n    port) {", ["port"]],
+  ])("still lists the parameters of the constructor %s", (code, names) => {
+    expect(javaDocTags(code).filter((t) => t.startsWith("@param"))).toEqual(names.map((n) => `@param ${n}`));
+  });
+
+  it("keeps the exceptions of a constructor with a comment after its parameter", () => {
+    expect(javaDocTags("App(int port /**/) throws IOException {")).toContain("@throws IOException");
+  });
+
+  it.each([
+    ["void f(int a /* x */, int b) {", ["@param a", "@param b"]],
+    ["void f(int a, // first\n      int b // second\n) {", ["@param a", "@param b"]],
+    ["void f(int /* width */ a, int[] b /* sizes */ []) {", ["@param a", "@param b"]],
+    ["App(int a /* x */) {", ["@param a"]],
+    ["record P(int x /* px */, int y /* px */) {", ["@param x", "@param y"]],
+    ["int f(/* nothing */) throws A /* x */, B {", ["@return", "@throws A", "@throws B"]],
+  ])("reads past the comments in %s", (code, tags) => {
+    const { text } = enter(`/**|\n${code}`, "java", java().extension);
+    expect(text).toBe(`/**\n * |${tags.map((t) => `\n * ${t}`).join("")}\n */\n${code}`);
+  });
+
+  it("keeps $ and letters outside ASCII in names", () => {
+    expect(javaDocTags("void f(List<String> $list, int a$b, String имя, int größe) throws Ошибка {")).toEqual([
+      "@param $list",
+      "@param a$b",
+      "@param имя",
+      "@param größe",
+      "@throws Ошибка",
+    ]);
+    expect(javaDocTags("@Größe App(@Größe int a) {")).toEqual(["@param a"]);
+    expect(javaDocTags("public Größe größe(int e\u0301) {")).toEqual(["@param e\u0301", "@return"]);
+    expect(javaDocTags("record Größe<Ж, $T>(int $x) {")).toEqual(["@param $x", "@param <Ж>", "@param <$T>"]);
+  });
+
+  it("does not list the receiver parameter", () => {
+    expect(javaDocTags("void f(@A Foo this, int a) {")).toEqual(["@param a"]);
+    expect(javaDocTags("Inner(Outer Outer.this, int a) {")).toEqual(["@param a"]);
+  });
+
+  it("adds only the summary line above an enum constant with arguments", () => {
+    expect(enter("enum Color {\n  /**|\n  RED(1),\n  GREEN(2);\n}", "java", java().extension).text).toBe(
+      "enum Color {\n  /**\n   * |\n   */\n  RED(1),\n  GREEN(2);\n}",
+    );
+  });
 });

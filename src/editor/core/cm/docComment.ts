@@ -65,7 +65,7 @@ const JAVA_MODIFIERS =
 function javaDeclaration(text: string): string {
   let s = text.trimStart();
   for (;;) {
-    const a = /^@(?!interface\b)[\w.]+\s*/.exec(s);
+    const a = /^@(?!interface\b)[\p{ID_Continue}$.]+\s*/u.exec(s);
     if (a) {
       s = s.slice(a[0].length);
       if (s.startsWith("(")) {
@@ -154,18 +154,37 @@ export function cDocTags(text: string): string[] {
 
 /** Type parameter names of `<T extends A, U>`. */
 function typeParams(list: string): string[] {
-  return splitTopLevel(list.slice(1, -1), true).flatMap((p) => /^\s*(\w+)/.exec(p)?.[1] ?? []);
+  return splitTopLevel(list.slice(1, -1), true).flatMap((p) => /^\s*([\p{ID_Continue}$]+)/u.exec(p)?.[1] ?? []);
 }
 
-/** Parameter names of `(final int a, Map<K, V>... b)`. */
+/** Parameter names of `(final int a, Map<K, V>... b)`, without a method's receiver (`Foo this`). */
 function paramNames(list: string): string[] {
-  return splitTopLevel(list.slice(1, -1), true).flatMap((p) => /(\w+)\s*(\[\s*\])*\s*$/.exec(p.trim())?.[1] ?? []);
+  return splitTopLevel(list.slice(1, -1), true)
+    .flatMap((p) => /([\p{ID_Continue}$]+)\s*(\[\s*\]\s*)*$/u.exec(p)?.[1] ?? [])
+    .filter((name) => name !== "this");
+}
+
+/** Whether `(…)` declares parameters (`Type name`), not the arguments of an enum constant or a call. */
+function declaresParams(list: string): boolean {
+  const params = splitTopLevel(list.slice(1, -1), true);
+  return (
+    !params.length ||
+    params.some((param) => {
+      const bare = javaDeclaration(param)
+        .replace(/@[\p{ID_Continue}$.]+(?:\s*\([^()]*\))?/gu, " ") // on a part of the type: `Map.@Nullable Entry`, `String @Nullable []`
+        .replace(/<.*>/s, " ")
+        .replace(/\[\s*\]|\.{3}/g, " ")
+        .replace(/\s*\.\s*/g, ".");
+      return /^[\p{L}_$][\p{L}\p{N}_$.]*\s+[\p{L}_$][\p{L}\p{N}_$.]*$/u.test(bare.trim());
+    })
+  );
 }
 
 /** `@param` / `@return` / `@throws` lines for the Java declaration in `text` (the code below the `/**`). */
 export function javaDocTags(text: string): string[] {
-  const s = javaDeclaration(text);
-  const type = /^(class|interface|record|enum|@interface)\s+\w+\s*/.exec(s);
+  // The empty comments are the ones `withoutLiterals` keeps; one in front already documents the code.
+  const s = javaDeclaration(text).replace(/(?!^)\/\*\*\//g, " ");
+  const type = /^(class|interface|record|enum|@interface)\s+[\p{ID_Continue}$]+\s*/u.exec(s);
   if (type) {
     let rest = s.slice(type[0].length);
     const tags: string[] = [];
@@ -195,15 +214,17 @@ export function javaDocTags(text: string): string[] {
   if (open < 0) return [];
   const head = rest.slice(0, open).trim();
   // `Type name` for a method, a lone `Name` for a constructor; anything else is not a declaration.
-  const m = /^(?:([\w$.]+(?:\s*<.*>)?(?:\s*\[\s*\])*)\s+)?([\w$]+)$/.exec(head);
+  const m = /^(?:([\p{ID_Continue}$.]+(?:\s*<.*>)?(?:\s*\[\s*\])*)\s+)?([\p{ID_Continue}$]+)$/u.exec(head);
   if (!m || /^(return|throw|new|else|case|yield|assert)$/.test(m[1] ?? "")) return [];
   const end = closing(rest, open);
   if (end < 0) return [];
   const returnType = m[1];
-  const tags = paramNames(rest.slice(open, end)).map((n) => `@param ${n}`);
+  const params = rest.slice(open, end);
+  if (!returnType && !declaresParams(params)) return [];
+  const tags = paramNames(params).map((n) => `@param ${n}`);
   tags.push(...generics.map((g) => `@param <${g}>`));
   if (returnType && returnType !== "void") tags.push("@return");
-  const throws = /^\s*throws\s+([\w$.,\s<>]+?)\s*(?:\{|;|$)/.exec(rest.slice(end));
+  const throws = /^\s*throws\s+([\p{ID_Continue}$.,\s<>]+?)\s*(?:\{|;|$)/u.exec(rest.slice(end));
   if (throws) tags.push(...splitTopLevel(throws[1]!, true).map((t) => `@throws ${t.trim()}`));
   return tags;
 }

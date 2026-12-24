@@ -2,12 +2,15 @@ import { Annotation, ChangeSet, EditorState, Prec, Text, type Extension } from "
 import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree, getIndentUnit, indentString } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
+import { rubyPlaces } from "./rubyInterpolation";
 
 /** Files where `name="…"` may be a JSX attribute, which has no escapes, even if the tree shows a string. */
 const JSX = new Set(["javascriptreact", "typescriptreact"]);
 const JS = new Set([...JSX, "javascript", "typescript"]);
-const LANGUAGES = new Set([...JS, "java", "kotlin", "python", "rust", "go", "c", "cpp"]);
-const BYTE_LANGUAGES = new Set(["go", "c", "cpp"]);
+const LANGUAGES = new Set([...JS, "java", "kotlin", "python", "rust", "go", "c", "cpp", "csharp", "swift", "ruby"]);
+/** Ruby's `'…'`, where only `\\` and `\'` are escapes. */
+const RUBY_SINGLE = "ruby-single";
+const BYTE_LANGUAGES = new Set(["go", "c", "cpp", "ruby"]);
 const BYTE_ESCAPE = /^\\[x0-7]/;
 
 interface PlainString {
@@ -76,33 +79,46 @@ function concatenable(state: EditorState, { from, to }: SyntaxNode): boolean {
 function readEscape(text: string, at: number, language: string, slash = false): { end: number; value: string } {
   const rest = text.slice(at + 1);
   const ch = rest[0];
+  if (language === RUBY_SINGLE && ch !== "\\" && ch !== "'") {
+    const end = Math.min(at + 2, text.length);
+    return { end, value: text.slice(at, end) };
+  }
   const basic: Record<string, string> = { n: "\n", r: "\r", t: "\t", "\\": "\\", '"': '"', "'": "'" };
-  if (language !== "rust") basic.b = "\b";
-  if (!["kotlin", "rust"].includes(language)) basic.f = "\f";
-  if (["python", "go", "c", "cpp"].includes(language)) basic.a = "\x07";
-  if (!["java", "kotlin", "rust"].includes(language)) basic.v = "\v";
+  if (!["rust", "swift"].includes(language)) basic.b = "\b";
+  if (!["kotlin", "rust", "swift"].includes(language)) basic.f = "\f";
+  if (["python", "go", "c", "cpp", "csharp", "ruby"].includes(language)) basic.a = "\x07";
+  if (!["java", "kotlin", "rust", "swift"].includes(language)) basic.v = "\v";
+  if (language === "csharp" || language === "ruby") basic.e = "\x1b";
   if (slash) basic["/"] = "/";
   if (language === "kotlin") basic.$ = "$";
-  if (language === "java") basic.s = " ";
+  if (language === "java" || language === "ruby") basic.s = " ";
   if (language === "c" || language === "cpp") basic["?"] = "?";
   if (ch && basic[ch] !== undefined) return { end: at + 2, value: basic[ch] };
   let numeric: RegExpExecArray | null = null;
   let radix = 16;
   if (ch === "u") {
     if (language === "rust") numeric = /^u\{([\da-fA-F][\da-fA-F_]{0,6})\}/.exec(rest);
+    else if (language === "swift") numeric = /^u\{([\da-fA-F]{1,8})\}/.exec(rest);
+    else if (language === "ruby") numeric = /^u\{\s*([\da-fA-F]{1,6})\s*\}/.exec(rest);
     else if (JS.has(language)) numeric = /^u\{([\da-fA-F]+)\}/.exec(rest);
-    if (!numeric && language !== "rust")
+    if (!numeric && !["rust", "swift"].includes(language))
       numeric = (language === "java" ? /^u+([\da-fA-F]{4})/ : /^u([\da-fA-F]{4})/).exec(rest);
-  } else if (ch === "U" && ["python", "go", "c", "cpp"].includes(language)) {
+  } else if (ch === "U" && ["python", "go", "c", "cpp", "csharp"].includes(language)) {
     numeric = /^U([\da-fA-F]{8})/.exec(rest);
-  } else if (ch === "x" && !["java", "kotlin"].includes(language)) {
-    numeric = (language === "c" || language === "cpp" ? /^x([\da-fA-F]+)/ : /^x([\da-fA-F]{2})/).exec(rest);
+  } else if (ch === "x" && !["java", "kotlin", "swift"].includes(language)) {
+    if (language === "c" || language === "cpp") numeric = /^x([\da-fA-F]+)/.exec(rest);
+    else if (language === "csharp") numeric = /^x([\da-fA-F]{1,4})/.exec(rest);
+    else if (language === "ruby") numeric = /^x([\da-fA-F]{1,2})/.exec(rest);
+    else numeric = /^x([\da-fA-F]{2})/.exec(rest);
   } else if (ch && /[0-7]/.test(ch)) {
     radix = 8;
-    if (["python", "c", "cpp"].includes(language)) numeric = /^([0-7]{1,3})/.exec(rest);
+    if (["python", "c", "cpp", "ruby"].includes(language)) numeric = /^([0-7]{1,3})/.exec(rest);
     else if (language === "java") numeric = /^([0-3][0-7]{0,2}|[4-7][0-7]?)/.exec(rest);
     else if (language === "go") numeric = /^([0-7]{3})/.exec(rest);
-    else if (ch === "0" && (language === "rust" || (JS.has(language) && !/\d/.test(rest[1] ?? ""))))
+    else if (
+      ch === "0" &&
+      (["rust", "csharp", "swift"].includes(language) || (JS.has(language) && !/\d/.test(rest[1] ?? "")))
+    )
       return { end: at + 2, value: "\0" };
   }
   if (numeric) {
@@ -110,17 +126,19 @@ function readEscape(text: string, at: number, language: string, slash = false): 
     const scalar = !(value >= 0xd800 && value <= 0xdfff);
     const valid =
       value <= 0x10ffff &&
-      (!(language === "rust" || language === "go") || scalar) &&
+      (!["rust", "go", "swift", "ruby"].includes(language) || scalar) &&
       !(language === "rust" && ch === "x" && value > 0x7f) &&
       !(language === "go" && radix === 8 && value > 0xff);
     if (valid) return { end: at + 1 + numeric[0].length, value: String.fromCodePoint(value) };
   }
-  if (ch === "\n" && !["java", "kotlin", "go"].includes(language)) {
+  if (ch === "\n" && !["java", "kotlin", "go", "csharp", "swift"].includes(language)) {
     const whitespace = language === "rust" ? /^\n\s*/.exec(rest)![0] : "\n";
     return { end: at + 1 + whitespace.length, value: "" };
   }
   const end = Math.min(at + 2, text.length);
-  return { end, value: text.slice(at, end) };
+  // Ruby drops the backslash before any other character; `\cx`, `\C-x` and `\M-x` are control characters.
+  const dropped = language === "ruby" && !!ch && !/[cCMux0-7]/.test(ch);
+  return { end, value: text.slice(dropped ? at + 1 : at, end) };
 }
 
 /** The character whose UTF-8 bytes are written as escapes from `at`; bytes that form none stay as written. */
@@ -155,6 +173,31 @@ function wideConcatenation(state: EditorState, { parent }: SyntaxNode): boolean 
   return false;
 }
 
+/** Whether a C#, Swift or Ruby token that looks like a plain string is a part of another literal or of a directive. */
+function partOfOtherLiteral(state: EditorState, node: SyntaxNode, language: string): boolean {
+  // The mode reads a regular expression of several lines and the data after `__END__` as code, for example.
+  if (language === "ruby") return !rubyPlaces(state.sliceDoc(), [node.from], "code");
+  const line = state.doc.lineAt(node.from);
+  const before = line.text.slice(0, node.from - line.from);
+  // A line of a multi-line string is a token of its own, with its indentation.
+  if (!before) return true;
+  if (language === "swift") {
+    // The mode doesn't know #"raw"# strings and /regular expressions/: it reads their quotes as strings.
+    // A string after one of them on the same line is left alone too.
+    let code = "";
+    let end = node.from;
+    for (let n = node.prevSibling; n && n.from >= line.from; n = n.prevSibling) {
+      if (n.name !== "string") continue;
+      code = `""${state.sliceDoc(n.to, end)}${code}`;
+      end = n.from;
+    }
+    return /#["/]|(^|[\s=(,:;[{])\/[^\s/*]/.test(`${state.sliceDoc(line.from, end)}${code}"`);
+  }
+  const previous = node.prevSibling;
+  // `#line 1 "path"` has no escapes; `{x}"…"` goes on after an interpolation.
+  return /^\s*#/.test(before) || (previous?.name === "templateDelimiter" && previous.to === node.from);
+}
+
 function plainStringAt(state: EditorState, from: number, to: number, language: string): PlainString | null {
   const tree = ensureSyntaxTree(state, to, 50);
   if (!tree) return null;
@@ -163,7 +206,7 @@ function plainStringAt(state: EditorState, from: number, to: number, language: s
       const text = state.sliceDoc(node.from, node.to);
       const quote = text[0];
       if (
-        (quote !== '"' && !(quote === "'" && (JS.has(language) || language === "python"))) ||
+        (quote !== '"' && !(quote === "'" && (JS.has(language) || language === "python" || language === "ruby"))) ||
         text.length < 2 ||
         text.at(-1) !== quote ||
         text.startsWith(quote.repeat(3)) ||
@@ -173,6 +216,8 @@ function plainStringAt(state: EditorState, from: number, to: number, language: s
         return null;
       // Markup without a closing tag yet, or with type arguments (`<Foo<T> name="…">`), parses as plain code.
       if (JSX.has(language) && /[\w$:-]=$/.test(state.sliceDoc(Math.max(0, node.from - 2), node.from))) return null;
+      if (["csharp", "swift", "ruby"].includes(language) && partOfOtherLiteral(state, node, language)) return null;
+      if (language === "ruby" && quote === "'") language = RUBY_SINGLE;
       // Stream modes may merge adjacent tokens. Only accept one complete literal,
       // and never split an existing escape sequence at either selection boundary.
       for (let i = 1; i < text.length - 1; i++) {
@@ -199,15 +244,19 @@ function plainStringAt(state: EditorState, from: number, to: number, language: s
 }
 
 function escapeText(text: string, literal: PlainString): string {
+  if (literal.language === RUBY_SINGLE) return text.replace(/[\\']/g, "\\$&");
   // oxlint-disable-next-line no-control-regex -- pasted control characters need literal escapes
-  return text.replace(/[\\"'\n\r\t\x00-\x1f\u2028\u2029$]/g, (ch) => {
+  return text.replace(/[\\"'\n\r\t\x00-\x1f\x85\u2028\u2029$]|#(?=[{$@])/g, (ch) => {
+    // `#{x}`, `#$x` and `#@x` interpolate in Ruby.
+    if (ch === "#") return literal.language === "ruby" ? "\\#" : ch;
     if (ch === "\\" || ch === literal.quote || (ch === "$" && literal.language === "kotlin")) return `\\${ch}`;
     if (ch === "\n") return "\\n";
     if (ch === "\r") return "\\r";
     if (ch === "\t") return "\\t";
     const code = ch.charCodeAt(0);
-    if (code < 32 || (JS.has(literal.language) && code >= 0x2028)) {
-      if (literal.language === "rust") return `\\u{${code.toString(16)}}`;
+    const lineBreak = literal.language === "csharp" ? code >= 0x85 : JS.has(literal.language) && code >= 0x2028;
+    if (code < 32 || lineBreak) {
+      if (literal.language === "rust" || literal.language === "swift") return `\\u{${code.toString(16)}}`;
       if (literal.language === "c" || literal.language === "cpp") return `\\${code.toString(8).padStart(3, "0")}`;
       return `\\u${code.toString(16).padStart(4, "0")}`;
     }
@@ -224,6 +273,13 @@ function pastedText(text: string, literal: PlainString): string {
     .match(/[^\n]*\n|[^\n]+$/g)!
     .map((line) => escapeText(line, literal))
     .join(`${quote} +\n${splitIndent}${quote}`);
+}
+
+/** `escaped` without the interpolation that its ends would start in Ruby with the `#`, or the name or brace, next to it. */
+function keepLiteral(state: EditorState, from: number, to: number, escaped: string, literal: PlainString): string {
+  if (literal.language !== "ruby") return escaped;
+  if (state.sliceDoc(from - 1, from) === "#" && /^[{$@]/.test(escaped)) escaped = `\\${escaped}`;
+  return /[{$@]/.test(state.sliceDoc(to, to + 1)) ? escaped.replace(/#$/, "\\#") : escaped;
 }
 
 function unescapeText(text: string, literal: PlainString): string {
@@ -261,10 +317,12 @@ export function stringClipboard(language: string | undefined): Extension {
             return;
           }
           const text = inserted.toString();
-          const escaped = pastedText(text, literals[index]!);
+          const literal = literals[index]!;
+          const escaped = keepLiteral(state, from, to, pastedText(text, literal), literal);
           const insert = Text.of(escaped.split("\n"));
           split ||= insert.lines > 1;
-          if (escaped !== text) corrections.push({ from: fromB, to: toB, insert });
+          // Lines that stay as they are, in Ruby's `'…'`, are corrected too, so that no indentation is added to them.
+          if (escaped !== text || insert.lines > 1) corrections.push({ from: fromB, to: toB, insert });
         });
         if (!valid || !corrections.length) return tr;
         const changes = ChangeSet.of(corrections, tr.newDoc.length);

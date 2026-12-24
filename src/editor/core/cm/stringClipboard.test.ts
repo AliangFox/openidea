@@ -25,6 +25,9 @@ const modes = [
   ["Go", "go"],
   ["C", "c"],
   ["C++", "cpp"],
+  ["C#", "csharp"],
+  ["Swift", "swift"],
+  ["Ruby", "ruby"],
 ] as const;
 
 async function make(mode: string, language: string, marked: string, settings: unknown = {}) {
@@ -315,6 +318,168 @@ describe("string clipboard", () => {
     dispatchPaste(view, '"\\\n');
     expect(view.state.doc.toString()).toBe('value = ""\\\n"');
     expect(validateEditorExtras({}).smartKeys.escapeOnPaste).toBe(true);
+  });
+
+  describe("C# and Swift", () => {
+    const text = 'say "hi" \\path\\new\t$a {b}';
+    const pasted = async (mode: string, language: string, source: string, clip = text) => {
+      const view = await make(mode, language, source);
+      dispatchPaste(view, clip);
+      return view.state.doc.toString();
+    };
+
+    it.each([
+      ["C#", "csharp", 'var a = "|";', 'say \\"hi\\" \\\\path\\\\new\\t$a {b}'],
+      ["Swift", "swift", 'let a = "|"', 'say \\"hi\\" \\\\path\\\\new\\t$a {b}'],
+    ])("%s escapes a paste and copies the text back: %s %s", async (mode, language, source, escaped) => {
+      const view = await make(mode, language, source);
+      dispatchPaste(view, text);
+      expect(view.state.doc.toString()).toBe(source.replace("|", () => escaped));
+      const anchor = source.indexOf("|");
+      view.dispatch({ selection: { anchor, head: anchor + escaped.length } });
+      expect(copiedText(view.state)).toBe(text);
+    });
+
+    it.each(['f("#", "|")', 'f("a /b", "|")', 'f(a / b, "|")', 'f(/* c */ "|")'])(
+      "escapes a paste into a Swift string after %s",
+      async (source) => {
+        expect(await pasted("Swift", "swift", source, '"')).toBe(source.replace("|", () => '\\"'));
+      },
+    );
+
+    it("writes control characters and line separators as escapes", async () => {
+      const clip = "\0\x1b\x85\u2028";
+      expect(await pasted("C#", "csharp", 'var a = "|";', clip)).toBe('var a = "\\u0000\\u001b\\u0085\\u2028";');
+      expect(await pasted("Swift", "swift", 'let a = "|"', clip)).toBe('let a = "\\u{0}\\u{1b}\x85\u2028"');
+    });
+
+    it.each([
+      ["C#", "csharp", 'var a = "«\\x41\\u0042\\U00000043\\0\\a\\e\\q»";', "ABC\0\x07\x1b\\q"],
+      ["Swift", "swift", 'let a = "«\\u{41}\\0\\\'\\x41\\b»"', "A\0'\\x41\\b"],
+    ])("%s reads only its own escapes on copy: %s %s", async (mode, language, source, expected) => {
+      expect(copiedText((await make(mode, language, source)).state)).toBe(expected);
+    });
+
+    it.each([
+      ["C#", "csharp", 'var a = @"|";'],
+      ["C#", "csharp", 'var a = $"|";'],
+      ["C#", "csharp", 'var a = """|""";'],
+      ["C#", "csharp", 'var a = """\n"|"\n""";'],
+      ["C#", "csharp", 'var a = """\n  "|"\n  """;'],
+      ["C#", "csharp", 'var a = $"""\n  {b}"|"\n  """;'],
+      ["C#", "csharp", '#line 1 "|"'],
+      ["C#", "csharp", "var a = '|';"],
+      ["C#", "csharp", '// "|"'],
+      ["Swift", "swift", 'let a = #"|"#'],
+      ["Swift", "swift", 'let a = """\n"|"\n"""'],
+      ["Swift", "swift", 'let a = """\n  "|"\n  """'],
+      ["Swift", "swift", 'let a = """\n  \\(b)"|"\n  """'],
+      ["Swift", "swift", 'let a = "|\\(b)"'],
+      ["Swift", "swift", '// "|"'],
+      ["Swift", "swift", 'let a = #"say "hi" there "|" end"#'],
+      ["Swift", "swift", 'let a = ##"say "hi" "|""##'],
+      ["Swift", "swift", 'let r = /"|"/'],
+      ["Swift", "swift", 'let r = /a"b"c"|"/'],
+      ["Swift", "swift", 'f(#/"|"/#)'],
+      ["Swift", "swift", 's.first{/"|"/}'],
+    ])("%s leaves other literals and code alone: %s %s", async (mode, language, source) => {
+      const view = await make(mode, language, source, { smartKeys: { reformatOnPaste: "none" } });
+      dispatchPaste(view, '"\\');
+      expect(view.state.doc.toString()).toBe(source.replace("|", () => '"\\'));
+    });
+  });
+
+  describe("Ruby", () => {
+    const pasted = async (source: string, clip: string, settings?: unknown) => {
+      const view = await make("Ruby", "ruby", source, settings);
+      dispatchPaste(view, clip);
+      return view.state.doc.toString();
+    };
+    const copied = async (source: string) => copiedText((await make("Ruby", "ruby", source)).state);
+
+    it.each([
+      [
+        'a = "|"',
+        'say "it\'s" \\d\t#{b} #$c #@d #1 $e {f}\n',
+        'say \\"it\'s\\" \\\\d\\t\\#{b} \\#$c \\#@d #1 $e {f}\\n',
+      ],
+      ["a = '|'", 'say "it\'s" \\d\t#{b} #$c', 'say "it\\\'s" \\\\d\t#{b} #$c'],
+    ])("escapes a paste into %s and copies the text back", async (source, text, escaped) => {
+      expect(await pasted(source, text)).toBe(source.replace("|", () => escaped));
+      expect(await copied(source.replace("|", () => `«${escaped}»`))).toBe(text);
+    });
+
+    it.each(["none", "indentBlock", "indentEachLine", "reformatBlock"])(
+      "keeps the line breaks of a paste into '…' and adds no indentation (reformat: %s)",
+      async (reformatOnPaste) => {
+        const settings = { smartKeys: { reformatOnPaste } };
+        expect(await pasted("def a\n  b '|'\nend", "one\n  two\nit's", settings)).toBe(
+          "def a\n  b 'one\n  two\nit\\'s'\nend",
+        );
+        expect(await pasted("def a\n  b '|'\nend", "one\ntwo", settings)).toBe("def a\n  b 'one\ntwo'\nend");
+      },
+    );
+
+    it.each([
+      ['a = "«\\a\\e\\s\\0\\101\\x4a\\u0042\\u{1F600}»"', "\x07\x1b \0AJB\u{1F600}"],
+      ['a = "«\\xC3\\xA9\\303\\251»"', "éé"],
+      ['a = "«\\q\\#{b}\\é\\😀»"', "q#{b}é😀"],
+      ['a = "«\\cx\\C-x\\M-x\\xFF\\uD800\\u{41 42}»"', "\\cx\\C-x\\M-x\\xFF\\uD800\\u{41 42}"],
+      ["a = '«\\n\\x41\\\"\\\\\\'»'", "\\n\\x41\\\"\\'"],
+    ])("reads only the escapes of the literal on copy: %s", async (source, expected) => {
+      expect(await copied(source)).toBe(expected);
+    });
+
+    it.each([
+      ['a = "#|"', "{b}", 'a = "#\\{b}"'],
+      ['a = "#|"', "@b", 'a = "#\\@b"'],
+      ['a = "|{b}"', "#", 'a = "\\#{b}"'],
+      ['a = "«c»$b"', "x#", 'a = "x\\#$b"'],
+      ['a = "#| c"', "1 #", 'a = "#1 # c"'],
+      ["a = '#|'", "{b}", "a = '#{b}'"],
+    ])("starts no interpolation at the ends of a paste: %s + %s", async (source, clip, expected) => {
+      expect(await pasted(source, clip)).toBe(expected);
+    });
+
+    it.each([
+      'x = ok ? "|" : "b"',
+      'x = ok ? "b" : "|"',
+      'x = ok ?\n  "|" : "b"',
+      'h = {"a":"|"}',
+      'h = {"a":"b","c":"|"}',
+      'h = {a:"|"}',
+      '"|".b',
+      'a = "#{b["|"]}"',
+      'a = b / 2; c = "|"',
+      'a = /\n  "b"\n/x\nc = "|"',
+    ])("escapes a paste into %s", async (source) => {
+      expect(await pasted(source, '"')).toBe(source.replace("|", () => '\\"'));
+    });
+
+    it.each([
+      'a = "#{b} |"',
+      'a = /\n  "|"\n/x',
+      'a = %(\n<a>#@x"|"\n)',
+      'a = "#{b}|"',
+      "a = `|`",
+      "a = :'|'",
+      "a = %q(|)",
+      'a = %q("|")',
+      'a = %q(\n"|"\n)',
+      'a = %q(\n  "|"\n)',
+      'a = "\n|"',
+      'a = <<~EOS\n"|"\nEOS',
+      'a = <<~EOS\n  "|"\nEOS',
+      'a = /"|"/',
+      'a = "b""|"',
+      "a = 'b\\|c'",
+      '# "|"',
+      '=begin\n b "|"\n=end',
+      '__END__\n<a href="|">',
+    ])("leaves other literals and code alone: %s", async (source) => {
+      const settings = { smartKeys: { reformatOnPaste: "none" } };
+      expect(await pasted(source, "\"'\\", settings)).toBe(source.replace("|", () => "\"'\\"));
+    });
   });
 
   it("escapes Kotlin dollars and unescapes them on copy", async () => {

@@ -28,6 +28,8 @@ export type ProfileOverrides = Readonly<Record<string, InspectionOverride>>;
 
 export interface CustomProfile {
   name: string;
+  /** Free-text description shown in Settings › Editor › Inspections. */
+  description?: string;
   overrides: ProfileOverrides;
 }
 
@@ -37,6 +39,10 @@ export interface InspectionSettingsValid {
   profile: ProfileId;
   default: ProfileOverrides;
   project: ProfileOverrides;
+  /** Description of the `Default` profile. */
+  defaultDescription: string;
+  /** Description of the `Project Default` profile. */
+  projectDescription: string;
   ideProfiles: CustomProfiles;
   projectProfiles: CustomProfiles;
 }
@@ -45,6 +51,8 @@ export const DEFAULT_INSPECTIONS: InspectionSettingsValid = {
   profile: "default",
   default: {},
   project: {},
+  defaultDescription: "",
+  projectDescription: "",
   ideProfiles: {},
   projectProfiles: {},
 };
@@ -89,7 +97,8 @@ function validateCustom(raw: unknown): Record<string, CustomProfile> {
     const o = obj(v);
     if (!key.trim()) continue;
     const name = typeof o.name === "string" && o.name.trim() ? o.name.trim() : key;
-    out[key] = { name, overrides: validateOverrides(o.overrides) };
+    const description = typeof o.description === "string" ? o.description.trim() : "";
+    out[key] = { name, ...(description ? { description } : {}), overrides: validateOverrides(o.overrides) };
   }
   return out;
 }
@@ -104,6 +113,8 @@ export function validateInspections(raw: unknown): InspectionSettingsValid {
     profile,
     default: validateOverrides(r.default),
     project: validateOverrides(r.project),
+    defaultDescription: typeof r.defaultDescription === "string" ? r.defaultDescription.trim() : "",
+    projectDescription: typeof r.projectDescription === "string" ? r.projectDescription.trim() : "",
     ideProfiles: validateCustom(r.ideProfiles),
     projectProfiles: validateCustom(r.projectProfiles),
   };
@@ -140,6 +151,13 @@ export function effectiveProfileId(s: InspectionSettingsValid, hasProject: boole
 export function profileLabel(s: InspectionSettingsValid, id: ProfileId): string {
   if (id === "default" || id === "project") return PROFILE_LABELS[id];
   return customOf(s, id)?.name ?? id;
+}
+
+/** Description of profile `id`; empty when it has none. */
+export function profileDescription(s: InspectionSettingsValid, id: ProfileId): string {
+  if (id === "default") return s.defaultDescription;
+  if (id === "project") return s.projectDescription;
+  return customOf(s, id)?.description ?? "";
 }
 
 /** Overrides of profile `id` (empty when it does not exist). */
@@ -270,6 +288,10 @@ export const WORKFLOW_CYCLIC_NEEDS_PRODUCER = "github-workflow-cyclic-needs";
 export const EDITORCONFIG_INVALID_VALUE_PRODUCER = "editorconfig-invalid-value";
 export const EDITORCONFIG_DUPLICATE_PROPERTY_PRODUCER = "editorconfig-duplicate-property";
 export const EDITORCONFIG_MISPLACED_ROOT_PRODUCER = "editorconfig-misplaced-root";
+
+/** Markdown tables of contents that differ from the headings (`features/viewers/markdown/outdatedTable.ts`). */
+export const MARKDOWN_OUTDATED_TOC_PRODUCER = "markdown-outdated-toc";
+export const MARKDOWN_OUTDATED_TOC_INSPECTION = "builtin:markdown-outdated-toc";
 
 /** Python inheritance checks the IDE computes from its own inheritance graph (no server offers one). */
 export const PYTHON_CIRCULAR_BASES_PRODUCER = "python-circular-bases";
@@ -517,6 +539,15 @@ export const BUILTIN_INSPECTIONS: readonly BuiltinInspection[] = [
     group: "EditorConfig",
     description:
       "Reports 'root' in a section of .editorconfig, where it has no effect: it belongs above the first section. Alt+Enter moves it to the top of the file.",
+    defaultLevel: "warning",
+  },
+  {
+    id: MARKDOWN_OUTDATED_TOC_INSPECTION,
+    producer: MARKDOWN_OUTDATED_TOC_PRODUCER,
+    name: "Outdated table of contents",
+    group: "Markdown",
+    description:
+      "Reports a table of contents between two <!-- TOC --> comments whose entries differ from the headings of the Markdown file. Alt+Enter updates it.",
     defaultLevel: "warning",
   },
   {
