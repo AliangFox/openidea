@@ -307,6 +307,14 @@ export const MARKDOWN_UNUSED_LINK_DEFINITION_INSPECTION = "builtin:markdown-unus
 export const MARKDOWN_DUPLICATE_LINK_DEFINITION_PRODUCER = "markdown-duplicate-link-definition";
 export const MARKDOWN_DUPLICATE_LINK_DEFINITION_INSPECTION = "builtin:markdown-duplicate-link-definition";
 
+/** Django template names in `{% extends %}` / `{% include %}` that resolve to no template (`features/django/templateInspections.ts`). */
+export const DJANGO_MISSING_TEMPLATE_PRODUCER = "django-missing-template";
+export const DJANGO_MISSING_TEMPLATE_INSPECTION = "builtin:django-missing-template";
+
+/** Django template URL names in `{% url %}` that no project URLconf defines (`features/django/urlInspections.ts`). */
+export const DJANGO_UNRESOLVED_URL_PRODUCER = "django-unresolved-url";
+export const DJANGO_UNRESOLVED_URL_INSPECTION = "builtin:django-unresolved-url";
+
 /** Python inheritance checks the IDE computes from its own inheritance graph (no server offers one). */
 export const PYTHON_CIRCULAR_BASES_PRODUCER = "python-circular-bases";
 export const PYTHON_CIRCULAR_BASES_INSPECTION = "builtin:python-circular-bases";
@@ -396,6 +404,24 @@ export const BUILTIN_INSPECTIONS: readonly BuiltinInspection[] = [
     group: "Thymeleaf",
     description:
       "Reports Thymeleaf fragment expressions under src/main/resources that name a missing template, or a fragment the template does not define. Templates are looked up where application.properties or .yml puts them with spring.thymeleaf.prefix and suffix; off when the prefix is not a classpath: folder.",
+    defaultLevel: "warning",
+  },
+  {
+    id: DJANGO_MISSING_TEMPLATE_INSPECTION,
+    producer: DJANGO_MISSING_TEMPLATE_PRODUCER,
+    name: "Unresolved Django template reference",
+    group: "Django",
+    description:
+      "Reports template names in {% extends %} and {% include %} tags that do not name a template in the project's or an app's templates folder. Alt+Enter offers to create the template in the project's templates folder.",
+    defaultLevel: "warning",
+  },
+  {
+    id: DJANGO_UNRESOLVED_URL_INSPECTION,
+    producer: DJANGO_UNRESOLVED_URL_PRODUCER,
+    name: "Unresolved Django URL reference",
+    group: "Django",
+    description:
+      "Reports literal quoted URL names in {% url %} tags that no urls.py file of the project defines. Names whose namespace is unknown, or whose URL configuration is dynamic, external or could not be read completely, are left alone.",
     defaultLevel: "warning",
   },
   {
