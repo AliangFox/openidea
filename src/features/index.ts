@@ -104,6 +104,7 @@ const deferred: Feature[] = [
   { name: "python-packages", load: () => import("./python-packages") },
   { name: "viewers", load: () => import("./viewers") },
   { name: "web", load: () => import("./web") },
+  { name: "browser", load: () => import("./browser") },
   { name: "export-html", load: () => import("./export-html") },
   { name: "xml-actions", load: () => import("./xml-actions") },
   { name: "analysis", load: () => import("./analysis") },

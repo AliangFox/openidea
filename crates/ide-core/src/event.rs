@@ -99,6 +99,19 @@ pub enum McpUiRequest {
     RemoveBreakpoints { path: Option<String>, line: Option<u32> },
     /// Flushes the editor's pending breakpoint syncs before an agent reads the backend list.
     FlushBreakpoints,
+    /// Built-in browser agent tool request routed to the calling window.
+    BrowserAction {
+        action: String,
+        #[serde(default)]
+        #[specta(optional)]
+        tab_id: Option<String>,
+        #[serde(default)]
+        #[specta(optional)]
+        url: Option<String>,
+        #[serde(default)]
+        #[specta(optional)]
+        new_tab: Option<bool>,
+    },
 }
 
 /// A line breakpoint in an MCP request, with a 1-based line like every other MCP tool.
@@ -140,6 +153,28 @@ pub enum IdeEvent {
     IrohHostsChanged,
     /// The embedded web server started or stopped (any window may show its state).
     WebServerStatusChanged,
+    /// A built-in browser tab updated its URL, title, or loading state.
+    BrowserState {
+        window: String,
+        tab_id: String,
+        url: String,
+        title: String,
+        loading: bool,
+    },
+    /// A built-in browser tab requested opening a link in a new tab (e.g. `target="_blank"`).
+    BrowserOpenTab {
+        window: String,
+        url: String,
+    },
+    /// An IDE shortcut pressed while keyboard focus was inside a built-in browser window.
+    BrowserShortcut {
+        window: String,
+        key: String,
+        meta: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
     /// Agent automations, run history, or session schedules changed on the host.
     AutomationsChanged,
     /// A window entered or left full screen, itself or as a member of a full-screen window group.

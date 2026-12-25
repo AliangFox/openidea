@@ -33,6 +33,7 @@ import { DEFAULT_WORKFLOW, TERMINAL_MAX_FPS_OPTIONS } from "@/platform/workflowS
 import { AGENT_IDLE_RELEASE_LIMITS } from "@/platform/agentSettings";
 import { DEFAULT_SETTINGS } from "../model/schema";
 import { updateWebSettings, useWebSettings } from "@/features/web/settings";
+import { updateBrowserSettings, useBrowserSettings } from "@/features/browser/settings";
 
 export const TOOLS_GROUP = "Tools";
 
@@ -894,6 +895,24 @@ function BrowserPopupOption() {
   return <Toggle label="Show browser popup in the editor" checked={popup.value} onChange={popup.set} />;
 }
 
+function BuiltInBrowserOption() {
+  const page = usePageContext();
+  const form = useSettingsFormFor(page.pageId, page.scope);
+  const saved = useBrowserSettings((s) => s.enabled);
+  const enabled = form.useExternal("builtInBrowserEnabled", saved, async (value) => {
+    updateBrowserSettings({ enabled: value });
+    return value;
+  });
+  return (
+    <Toggle
+      label="Enable built-in browser"
+      hint="Adds an on-demand Browser tool window using native child webviews. Disabled by default; opening a project never loads it automatically."
+      checked={enabled.value}
+      onChange={enabled.set}
+    />
+  );
+}
+
 export const TOOLS_PAGES: PageSpec[] = [
   {
     id: "tools.database",
@@ -1367,6 +1386,12 @@ export const TOOLS_PAGES: PageSpec[] = [
             label: "Show browser popup in the editor",
             keywords: ["floating browser bar", "browser popup", "HTML editor", "preview button"],
             component: BrowserPopupOption,
+          },
+          {
+            kind: "custom",
+            label: "Enable built-in browser",
+            keywords: ["built-in browser", "webview", "sidebar browser", "tool window"],
+            component: BuiltInBrowserOption,
           },
         ],
       },

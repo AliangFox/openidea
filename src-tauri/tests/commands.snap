@@ -202,6 +202,17 @@ assembly_decompile                           always             project_host bin
 assembly_members                             always             project_host bindings async
 assembly_probe                               always             project_host bindings async
 assembly_types                               always             project_host bindings async
+browser_close                                always             desktop      bindings sync
+browser_close_all                            always             desktop      bindings sync
+browser_extract_page                         always             desktop      bindings async
+browser_go_back                              always             desktop      bindings sync
+browser_go_forward                           always             desktop      bindings sync
+browser_navigate                             always             desktop      bindings sync
+browser_open                                 always             desktop      bindings sync
+browser_page_info                            always             desktop      bindings sync
+browser_reload                               always             desktop      bindings sync
+browser_set_bounds                           always             desktop      bindings sync
+browser_set_visible                          always             desktop      bindings sync
 build_compile_file                           trusted            project_host bindings async
 build_dotnet_command                         trusted            project_host bindings async
 build_dotnet_ef                              trusted            project_host bindings async

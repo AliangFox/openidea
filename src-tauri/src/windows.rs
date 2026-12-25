@@ -1067,6 +1067,9 @@ pub fn keeps_window_state(label: &str) -> bool {
     if JOINING_GROUP.lock().iter().any(|l| l == label) {
         return false;
     }
+    if label.starts_with("browser-") {
+        return false;
+    }
     auxiliary_parent(label).is_none() && !AuxKind::ALL.iter().any(|k| k.name() == label)
 }
 
@@ -1077,7 +1080,9 @@ pub fn state_key(label: &str) -> &str {
 
 /// Whether `label` is a main/project window rather than an auxiliary dialog or tool window.
 pub fn is_main_window(label: &str) -> bool {
-    auxiliary_parent(label).is_none() && !AuxKind::ALL.iter().any(|k| k.name() == label)
+    !label.starts_with("browser-")
+        && auxiliary_parent(label).is_none()
+        && !AuxKind::ALL.iter().any(|k| k.name() == label)
 }
 
 /// A live main/project window to receive app-wide completion notices (last-focused main window, else any).

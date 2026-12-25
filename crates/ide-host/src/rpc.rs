@@ -565,7 +565,10 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::FileApiConfirm { .. }
         | IdeEvent::FileApiConfirmDone { .. }
         | IdeEvent::NotebookKernel { .. }
-        | IdeEvent::WebServerStatusChanged => true,
+        | IdeEvent::WebServerStatusChanged
+        | IdeEvent::BrowserState { .. }
+        | IdeEvent::BrowserOpenTab { .. }
+        | IdeEvent::BrowserShortcut { .. } => true,
     }
 }
 

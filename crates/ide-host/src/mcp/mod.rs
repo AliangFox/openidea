@@ -1,6 +1,7 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
 mod automations;
 mod background;
+mod browser;
 mod check;
 mod database;
 mod debug;
@@ -70,6 +71,7 @@ fn tool_groups(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
         ("Database", database::tools()),
     ];
     if local_desktop {
+        groups.push(("Browser", browser::tools()));
         groups.push(("Dev Containers", devcontainer::tools()));
     }
     groups.push(("Automations", automations::tools()));

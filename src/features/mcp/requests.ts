@@ -114,6 +114,24 @@ export async function handleMcpRequest(
     }
     return;
   }
+  if (request.type === "browserAction") {
+    try {
+      let result: string | null = null;
+      await executeActionOrThrow("browser.mcpAction", {
+        action: request.action,
+        tabId: request.tabId ?? null,
+        url: request.url ?? null,
+        newTab: request.newTab ?? false,
+        onResult: (value: string) => {
+          result = value;
+        },
+      });
+      await respondValue(id, true, null, result);
+    } catch (error) {
+      await respondValue(id, false, error instanceof Error ? error.message : String(error), null).catch(() => {});
+    }
+    return;
+  }
   try {
     const { path, line, column, endLine, endColumn, focus, preview } = request;
     const service = editor();

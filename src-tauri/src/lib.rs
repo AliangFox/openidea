@@ -8,6 +8,7 @@
 
 mod app_icon;
 mod application_focus;
+mod browser;
 mod built_in_server;
 mod cli;
 mod commands;
@@ -342,6 +343,9 @@ pub fn run() {
         tauri::WindowEvent::Focused(false) => application_focus::changed(window.app_handle(), false),
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
             window_groups::frame_changed(window.app_handle(), window.label());
+            if let Some(state) = window.try_state::<AppState>() {
+                state.browser.sync_host_position(window);
+            }
             #[cfg(windows)]
             if matches!(event, tauri::WindowEvent::Moved(_)) {
                 window_display::remember(window);
@@ -356,6 +360,7 @@ pub fn run() {
                 // Any window can be the one a plugin is asking, an auxiliary one included:
                 // without this its prompt survives the window and the plugin waits forever.
                 state.plugins.forget_client(window.label());
+                state.browser.close_window(window.app_handle(), window.label());
             }
             window_zoom::forget(window.label());
             if let Some(menu_state) = window.try_state::<menu::MenuState>() {
