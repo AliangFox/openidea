@@ -258,6 +258,7 @@ impl JavaBuildService {
             .any(|g| !previous.generated_origins.contains_key(g) && !merges_previous_output(g))
             || previous.unowned.iter().any(|path| !merges_previous_output(path));
         let from_scratch = from_scratch || (unattributed && has_changes);
+        let changed_sources = changed.len();
 
         let mut state = SetState {
             stamp,
@@ -584,6 +585,11 @@ impl JavaBuildService {
                 set = set.set_name,
                 files = compiled.len(),
                 rounds,
+                changed_sources,
+                from_scratch,
+                had_state,
+                stamp_changed,
+                unattributed,
                 upstream = set.upstream_states.len(),
                 libraries = set.libraries.len(),
                 javac_ms = javac_time.as_millis(),
@@ -727,7 +733,8 @@ struct SetBuild<'a> {
 /// What a launch runs after its build.
 #[derive(Debug, Default)]
 pub struct LaunchOutputs {
-    /// The class folders of the launch's projects, then its runtime classpath.
+    /// The class folders of the launch's projects, then its runtime classpath; every class folder
+    /// for [`Target::Module`] and [`Target::Project`].
     pub class_paths: Vec<PathBuf>,
     /// Why the build failed; the class folders keep the last successful classes.
     pub failure: Option<String>,
@@ -1409,7 +1416,7 @@ impl JavaBuild<'_> {
             }
             let projects = match select(target, &reactor_model) {
                 Ok((projects, launch)) => {
-                    class_path = launch;
+                    class_path.extend(launch);
                     projects
                 }
                 Err(reason) => return Ok(Built::Unsupported(reason)),
@@ -2748,6 +2755,7 @@ fn select<'m>(target: Target, model: &'m ReactorModel) -> Result<(Sets<'m>, Vec<
             }
         }
     };
+    let outputs = |sets: &Sets<'m>| sets.iter().map(|(p, test)| p.set(*test).output.clone()).collect();
     match target {
         Target::Launch { module, test, include_provided } => {
             let Some(project) = model.projects.iter().find(|p| p.dir == module) else {
@@ -2763,7 +2771,8 @@ fn select<'m>(target: Target, model: &'m ReactorModel) -> Result<(Sets<'m>, Vec<
             for member in model.projects.iter().filter(|p| p.dir.starts_with(&project.dir)) {
                 merge(&mut all, launch_projects(model, member, true));
             }
-            Ok((all, Vec::new()))
+            let outputs = outputs(&all);
+            Ok((all, outputs))
         }
         Target::File(file) => {
             let Some(project) = project_at(file) else {
@@ -2777,7 +2786,8 @@ fn select<'m>(target: Target, model: &'m ReactorModel) -> Result<(Sets<'m>, Vec<
             for project in &model.projects {
                 merge(&mut all, launch_projects(model, project, true));
             }
-            Ok((all, Vec::new()))
+            let outputs = outputs(&all);
+            Ok((all, outputs))
         }
     }
 }

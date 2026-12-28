@@ -45,7 +45,7 @@ import {
   selectFlutterDevice,
   useFlutterDevices,
 } from "@/workbench/flutterDevices";
-import { chooserJustClosed, ConfigChooserOverlay } from "./ConfigChooser";
+import { chooserJustClosed } from "./chooserClosed";
 import {
   discover,
   resetUnitTests,
@@ -79,6 +79,7 @@ import { RunDialogsOverlay } from "./dialogs";
 import { registerExternalTools } from "./externalTools";
 import { openImport } from "./importConfigs";
 import { watchJetbrainsImportOffer } from "./importOffer";
+import { registerUnlinkedProject } from "./unlinkedProject";
 import { registerComposerInstall } from "./composerInstall";
 import { registerNpmInstall } from "./npmInstall";
 import { registerInstallDependencies } from "./installDependencies";
@@ -104,7 +105,7 @@ import {
   runServiceSelection,
   watchServiceRunningCount,
 } from "./services";
-import { tomcatDebugExtension } from "./TomcatSessionPanel";
+import { tomcatDebugExtension } from "./tomcatDebug";
 import { liveServiceSession, serviceSessions, withoutAttachedDebug } from "./serviceSessions";
 import { ServiceImportHost } from "./serviceImport";
 import { selectedBuildTarget } from "./buildTarget";
@@ -121,9 +122,11 @@ import {
   listenForApplicationDeactivation,
   showApplicationUpdate,
   updateClasses,
+  updateTargetConfigId,
   updatableSessions,
 } from "./applicationUpdate";
 import { hotReload, hotReloadSession, hotRestart, syncFlutterRunApps } from "./flutterHotReload";
+import { registerAndroidBuildActions } from "./androidBuild";
 import { registerFlutterBuildActions } from "./flutterBuild";
 import { selectAndroidVariant, toggleAndroidVariants } from "./AndroidVariantChooser";
 import {
@@ -191,6 +194,11 @@ import { loadDeviceProviders, onDevice } from "./devices";
 import { tx } from "@/platform/i18n";
 import { UNITY_CONFIG_KIND, UNITY_TEST_KIND, showUnityAttach } from "./unity";
 import { registerUnityTestActions } from "./unityActions";
+
+const ConfigChooserOverlay = lazyWhen(
+  () => useRun((s) => s.chooserOpen),
+  () => import("./ConfigChooser").then((m) => m.ConfigChooserOverlay),
+);
 
 function trackFailedTestSelection(): () => void {
   let signature = "";
@@ -678,6 +686,15 @@ export function activate(): () => void {
       order: 7,
       component: lazyComponent(() => import("./UnitTestsView").then((m) => m.UnitTestsView)),
     }),
+    // The Debug tool window's console toolbar shows the Update button for debugged application
+    // configurations; the Run view has its own button. `ContributedToolbar` passes the session's
+    // `defaultArg` ({ id, configId, kind, running, debug }) to `run.updateApplication`.
+    registerMenuSlotItem("runConsole.toolbar", {
+      action: "run.updateApplication",
+      label: "Update Application",
+      icon: "refresh",
+      when: 'runDebug && runActive && (runConfigKind == "tomcat" || runConfigKind == "spring-boot")',
+    }),
     registerActions([
       {
         id: "unitTests.run",
@@ -761,12 +778,14 @@ export function activate(): () => void {
     registerUnityTestActions(),
     registerGoActions(),
     registerSwiftPackageActions(),
+    registerAndroidBuildActions(),
     registerFlutterBuildActions(),
     registerXcodeCleanActions(),
     syncCMakeBuildMenu(),
     registerCocoaPodsActions(),
     registerRunTabActions(),
     registerComposerInstall(),
+    registerUnlinkedProject(),
     registerNpmInstall(),
     registerInstallDependencies(),
     syncClangdDatabase(),
@@ -846,7 +865,7 @@ export function activate(): () => void {
         category: "Run",
         icon: "refresh",
         when: "run.updatableRunning",
-        run: () => showApplicationUpdate(),
+        run: ({ arg }) => showApplicationUpdate(updateTargetConfigId(arg)),
       },
       {
         id: "run.updateClasses",
@@ -1668,6 +1687,8 @@ export function activate(): () => void {
     onIdeEvent("settingsChanged", (e) => {
       if (
         !e.key ||
+        // `run.local.toml` was edited; Git ignores it, so `fsChanged` leaves it out.
+        e.key === "run.local" ||
         e.key === "languages" ||
         e.key.startsWith("languages.") ||
         e.key === "cmake" ||

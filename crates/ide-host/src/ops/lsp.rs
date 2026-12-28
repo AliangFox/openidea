@@ -1751,6 +1751,10 @@ pub(super) async fn virtual_document_content(
         let document = crate::ops::vcs::revision_virtual_document(host, window, uri, None).await?;
         return Ok(ide_lsp::VirtualDocumentContent { document, provider: None });
     }
+    if uri.starts_with("effective-pom:") {
+        let document = crate::ops::build::effective_pom_virtual_document(host, window, uri).await?;
+        return Ok(ide_lsp::VirtualDocumentContent { document, provider: None });
+    }
     if crate::ops::java::bytecode::is_bytecode_uri(uri) {
         let document = crate::ops::java::bytecode::bytecode_virtual_document(host, window, uri).await?;
         return Ok(ide_lsp::VirtualDocumentContent { document, provider: None });
@@ -1794,7 +1798,7 @@ async fn download_maven_sources(
             .ok_or_else(|| IdeError::unavailable("Maven local repository is unavailable"))?;
         let artifact = ide_build::maven::sources::artifact(&jar, &repository)
             .ok_or_else(|| IdeError::invalid("not an artifact in the Maven local repository"))?;
-        let model = super::build::load(&project.root, &project.build_cache_dir(), &settings);
+        let model = super::build::load(&super::build::workspace::window_scope(&project));
         let maven = model.maven.ok_or_else(|| IdeError::unavailable("no Maven project"))?;
         let owns = |p: &&ide_build::maven::MavenProject| {
             p.dependencies.iter().any(|d| d.group_id == artifact.group && d.artifact_id == artifact.name)
@@ -1910,7 +1914,10 @@ pub async fn lsp_library_sources(
 #[command(trust = trusted)]
 pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<String> {
     let archive = ide_vfs::split_archive_path(&path);
-    host.project(window)?.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
+    let project = host.project(window)?;
+    // Its tab may show the class as it was before a build outside the IDE.
+    super::build::refresh_changed_classes(&project.lsp, &project.documents, Default::default()).await;
+    project.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
 }
 
 /// The Java server's document for a `.java` entry of a library archive (`src.zip`, a sources jar).
@@ -2195,6 +2202,21 @@ pub async fn lsp_code_actions(
     let range = project.lsp.injected_request_range(target, range);
     let result = project.lsp.code_actions(target, range, only.clone()).await;
     let result = with_ruff_organize_imports(host, window, doc, &only, result, CancellationToken::new()).await;
+    let actions = with_plugin_code_actions(host, window, &project, doc, range, &only, result).await?;
+    prepare_actions(project, doc, version, actions).await
+}
+
+/// The plugin code actions for `range`, merged with the servers' answer; `only` filters the
+/// plugin actions too. Plugin actions still answer when no server offers any.
+async fn with_plugin_code_actions(
+    host: &Host,
+    window: &str,
+    project: &crate::Project,
+    doc: DocId,
+    range: Range,
+    only: &[String],
+    result: IdeResult<Vec<CodeAction>>,
+) -> IdeResult<Vec<CodeAction>> {
     let plugin_actions = match plugin_providers(host, window, doc, ProviderKind::CodeActions) {
         Some((plugins, d)) => plugin_call(move || plugins.provide_code_actions(&d, range)).await.unwrap_or_default(),
         None => Vec::new(),
@@ -2202,20 +2224,19 @@ pub async fn lsp_code_actions(
     let path = project.documents.identity(doc)?.0;
     let plugin_actions: Vec<CodeAction> = plugin_actions
         .into_iter()
-        .map(|(plugin, a)| plugin_code_action_in(&plugin, &plugin_edit_roots(&project, &path), a))
+        .map(|(plugin, a)| plugin_code_action_in(&plugin, &plugin_edit_roots(project, &path), a))
         .filter(|a| {
             only.is_empty()
                 || a.kind.as_ref().is_some_and(|k| only.iter().any(|o| k == o || k.starts_with(&format!("{o}."))))
         })
         .collect();
-    let actions = if plugin_actions.is_empty() {
-        result?
+    if plugin_actions.is_empty() {
+        result
     } else {
         let mut out = provider_server(result)?;
         out.extend(plugin_actions);
-        out
-    };
-    prepare_actions(project, doc, version, actions).await
+        Ok(out)
+    }
 }
 
 const ORGANIZE_IMPORTS: &str = "source.organizeImports";
@@ -2431,8 +2452,15 @@ pub async fn lsp_code_action_query(
             Ok(query) => (Ok(query.actions), query.advertised_kinds),
             Err(e) => (Err(e), None),
         };
-        let actions = with_ruff_organize_imports(host, window, doc, &only, actions, cancel).await?;
-        let actions = prepare_actions(project, doc, version, actions).await?;
+        let actions = with_ruff_organize_imports(host, window, doc, &only, actions, cancel.clone()).await;
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let actions = with_plugin_code_actions(host, window, &project, doc, range, &only, actions).await;
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let actions = prepare_actions(project, doc, version, actions?).await?;
         Ok(CodeActionQuery { actions, advertised_kinds })
     }
     .await;
@@ -3344,7 +3372,17 @@ pub async fn lsp_snapshot_diagnostics(
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
     let cancel = host.begin_project_read_request(window, request);
-    let result = project.lsp.snapshot_diagnostics(&path, &language, &text, &cancel).await;
+    let on_disk = if project.documents.by_path(&path).is_none() {
+        let (documents, path) = (project.documents.clone(), path.clone());
+        let max = documents.max_code_insight_bytes() as usize;
+        let loaded = blocking(move || documents.load_file_bounded(&path, max)).await;
+        loaded.is_ok_and(|disk| {
+            !disk.binary && ide_text::normalize_line_endings(&disk.text) == ide_text::normalize_line_endings(&text)
+        })
+    } else {
+        false
+    };
+    let result = project.lsp.snapshot_diagnostics(&path, &language, &text, on_disk, &cancel).await;
     host.end_request(request);
     result
 }

@@ -44,7 +44,7 @@ impl Subscribers {
     }
 
     /// Sends `event` to `client`, or without one to every window `allowed` accepts. A modeless
-    /// dialog revealed from a background event opens in one window: `preferred` (the last
+    /// dialog revealed from a background event, or a permission dialog, opens in one window: `preferred` (the last
     /// focused) when it can take it, else the first that can; with none subscribed yet it
     /// waits for the next window.
     fn deliver(
@@ -66,7 +66,7 @@ impl Subscribers {
                 }
             }
             // The host only allows a declared modeless dialog to be revealed without a window.
-            None if matches!(event, PluginEvent::RevealView { .. }) => {
+            None if matches!(event, PluginEvent::RevealView { .. } | PluginEvent::ConsentRequested { .. }) => {
                 let mut labels: Vec<String> = self.channels.keys().filter(|l| allowed(l)).cloned().collect();
                 if let Some(first) = preferred.and_then(|p| labels.iter().position(|l| l == p)) {
                     labels[..=first].rotate_right(1);
@@ -312,13 +312,22 @@ pub async fn plugin_set_project_enabled(
     .await
 }
 
-/// Validates the package in `path` for the install page (nothing is copied).
+/// Validates the package in `path` for the install page (nothing is copied). `together`: the
+/// packages installed together with it, whose APIs it may call.
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
-pub async fn plugin_preview_install(state: State<'_, AppState>, path: PathBuf) -> IdeResult<InstallPreview> {
+pub async fn plugin_preview_install(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    together: Vec<PathBuf>,
+) -> IdeResult<InstallPreview> {
     let host = state.plugins.clone();
-    blocking(move || host.preview_install(&path)).await
+    blocking(move || {
+        let together: Vec<&Path> = together.iter().map(PathBuf::as_path).collect();
+        host.preview_install_with(&path, &together)
+    })
+    .await
 }
 
 /// Installs the plugin package in `path` (a folder with `plugin.toml`) with
@@ -421,6 +430,50 @@ pub async fn plugin_forget_net_setting(
     blocking(move || plugins.forget_net_setting(&id, &setting, http)).await
 }
 
+/// The folder path a `fs.read:setting:` grant derives from `value`, validated
+/// with the manifest path rules; an error refuses the value.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn plugin_fs_read_setting_path(
+    state: State<'_, AppState>,
+    id: String,
+    setting: String,
+    value: String,
+) -> IdeResult<String> {
+    let plugins = state.plugins.clone();
+    blocking(move || plugins.fs_read_setting_path(&id, &setting, &value)).await
+}
+
+/// Approves `path` for the plugin's `fs.read:setting:<key>` grant (applied in
+/// Settings, or the pending row); refused when the setting no longer holds it.
+#[desktop_command(trust = outside_restricted)]
+#[tauri::command]
+#[specta::specta]
+pub async fn plugin_approve_fs_read_setting(
+    state: State<'_, AppState>,
+    id: String,
+    setting: String,
+    path: String,
+) -> IdeResult<PluginInfo> {
+    let plugins = state.plugins.clone();
+    blocking(move || plugins.approve_fs_read_setting(&id, &setting, &path)).await
+}
+
+/// Drops the approved folder path of a `fs.read:setting:<key>` grant (revoked,
+/// or the setting's value cleared).
+#[desktop_command(trust = outside_restricted)]
+#[tauri::command]
+#[specta::specta]
+pub async fn plugin_forget_fs_read_setting(
+    state: State<'_, AppState>,
+    id: String,
+    setting: String,
+) -> IdeResult<PluginInfo> {
+    let plugins = state.plugins.clone();
+    blocking(move || plugins.forget_fs_read_setting(&id, &setting)).await
+}
+
 /// Validated assets of a plugin whose id starts with `prefix` (icon theme mapping and SVGs).
 #[desktop_command(trust = always)]
 #[tauri::command]
@@ -508,11 +561,31 @@ pub(crate) async fn plugin_event_kinds(window: tauri::Window) -> Vec<EventKind> 
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_web_page(
+    window: tauri::Window,
     state: State<'_, AppState>,
     plugin_id: String,
     view: String,
+    detached_frame: Option<String>,
 ) -> IdeResult<ide_host::plugins::web::WebPage> {
-    state.plugins.web_page(&plugin_id, &view)
+    let page = state.plugins.web_page(&plugin_id, &view)?;
+    // WebView2 does not route the subresources of a cross-origin iframe in a window.open()
+    // popup to the custom protocol (see `crate::plugin_web`).
+    if cfg!(windows)
+        && let Some(frame) = detached_frame
+        && let Some(path) =
+            crate::plugin_web::loopback_url(&state.plugins, window.label(), &frame, &plugin_id, &view, &page.path)
+    {
+        return Ok(ide_host::plugins::web::WebPage { path });
+    }
+    Ok(page)
+}
+
+/// Gives up the loopback URL [`plugin_web_page`] made for `detached_frame`.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub fn plugin_web_page_release(window: tauri::Window, detached_frame: String) {
+    crate::plugin_web::release_frame(window.label(), &detached_frame);
 }
 
 #[desktop_command(trust = trusted)]
@@ -930,11 +1003,14 @@ pub fn plugin_set_theme_frame(state: State<'_, AppState>, color: Option<String>)
 
 ide_command::desktop_domain!(
     plugin_activation_event,
+    plugin_approve_fs_read_setting,
     plugin_approve_net_setting,
     plugin_assets,
     plugin_catalog,
     plugin_download_update,
+    plugin_forget_fs_read_setting,
     plugin_forget_net_setting,
+    plugin_fs_read_setting_path,
     plugin_grant,
     plugin_install_dir,
     plugin_install_set,
@@ -968,6 +1044,7 @@ ide_command::desktop_domain!(
     plugin_uninstall,
     plugin_unpack_package,
     plugin_web_page,
+    plugin_web_page_release,
     plugin_web_pty_spawn,
     plugin_web_read_file,
     plugin_web_save_file,
@@ -1007,6 +1084,20 @@ mod tests {
         assert_eq!(second.try_iter().count(), 0);
 
         subscribers.deliver(Some("second"), event.clone(), &|_| true, None);
+        assert_eq!(second.try_iter().collect::<Vec<_>>(), [event]);
+        assert_eq!(first.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_permission_dialog_opens_in_one_window() {
+        let mut subscribers = Subscribers::default();
+        let (first_channel, first) = recording_channel();
+        subscribers.subscribe("main", first_channel);
+        let (second_channel, second) = recording_channel();
+        subscribers.subscribe("second", second_channel);
+
+        let event = PluginEvent::ConsentRequested { plugin_id: "acme.reader".into(), capabilities: Vec::new() };
+        subscribers.deliver(None, event.clone(), &|_| true, Some("second"));
         assert_eq!(second.try_iter().collect::<Vec<_>>(), [event]);
         assert_eq!(first.try_iter().count(), 0);
     }
