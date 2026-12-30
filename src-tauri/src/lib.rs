@@ -360,10 +360,11 @@ pub fn run() {
             }
         }
         tauri::WindowEvent::Focused(true) => {
-            if let Some(state) = window.try_state::<AppState>()
-                && let Ok(project) = state.host.project(window.label())
-            {
-                project.lsp.recheck_editor_attached_documents();
+            if let Some(state) = window.try_state::<AppState>() {
+                if let Ok(project) = state.host.project(window.label()) {
+                    project.lsp.recheck_editor_attached_documents();
+                }
+                state.browser.sync_host_focus(window);
             }
             application_focus::changed(window.app_handle(), true);
             #[cfg(windows)]

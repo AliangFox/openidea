@@ -143,6 +143,62 @@ fn apply_rect(wv: &WebviewWindow, host: &Window, bounds: BrowserBounds) {
     let _ = wv.set_size(size);
 }
 
+/// Attaches `child` to `host` with `NSWindowAbove` so clicking or focusing the main IDE window
+/// never orders the main window over the built-in browser viewport.
+///
+/// On macOS AppKit, `orderOut:` (called by `wv.hide()` or initial `.visible(false)`) detaches a
+/// child window from its parent's `childWindows` list; calling `addChildWindow:ordered:` every
+/// time the browser becomes visible or the host gains focus restores the parent-child z-order.
+#[cfg(target_os = "macos")]
+fn attach_child_above(host: &Window, child: &WebviewWindow) {
+    use objc2_app_kit::{NSWindow, NSWindowOrderingMode};
+
+    let host = host.clone();
+    let child_handle = child.clone();
+    let _ = child.run_on_main_thread(move || {
+        let Ok(host_ptr) = host.ns_window() else { return };
+        let Ok(child_ptr) = child_handle.ns_window() else { return };
+        if host_ptr.is_null() || child_ptr.is_null() {
+            return;
+        }
+        let host_ns = unsafe { &*(host_ptr as *const NSWindow) };
+        let child_ns = unsafe { &*(child_ptr as *const NSWindow) };
+        if host_ns.isVisible() {
+            unsafe {
+                host_ns.addChildWindow_ordered(child_ns, NSWindowOrderingMode::Above);
+            }
+        } else {
+            host_ns.removeChildWindow(child_ns);
+            child_ns.orderOut(None);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn attach_child_above(_host: &Window, _child: &WebviewWindow) {}
+
+/// Detaches `child` from `host` before hiding or closing it.
+#[cfg(target_os = "macos")]
+fn detach_child(host: &Window, child: &WebviewWindow) {
+    use objc2_app_kit::NSWindow;
+
+    let host = host.clone();
+    let child_handle = child.clone();
+    let _ = child.run_on_main_thread(move || {
+        let Ok(host_ptr) = host.ns_window() else { return };
+        let Ok(child_ptr) = child_handle.ns_window() else { return };
+        if host_ptr.is_null() || child_ptr.is_null() {
+            return;
+        }
+        let host_ns = unsafe { &*(host_ptr as *const NSWindow) };
+        let child_ns = unsafe { &*(child_ptr as *const NSWindow) };
+        host_ns.removeChildWindow(child_ns);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detach_child(_host: &Window, _child: &WebviewWindow) {}
+
 impl BrowserManager {
     /// Creates or navigates a frameless browser `WebviewWindow` for `(window, tab_id)` at `bounds`.
     pub fn open(
@@ -163,7 +219,13 @@ impl BrowserManager {
 
         if let Some(wv) = app.get_webview_window(&wv_label) {
             apply_rect(&wv, window, bounds);
-            let _ = if visible { wv.show() } else { wv.hide() };
+            if visible {
+                let _ = wv.show();
+                attach_child_above(window, &wv);
+            } else {
+                detach_child(window, &wv);
+                let _ = wv.hide();
+            }
             wv.navigate(parsed.clone()).map_err(|e| IdeError::internal(format!("navigate failed: {e}")))?;
             let mut entries = self.entries.lock();
             let entry = entries.entry(entry_key).or_insert_with(|| BrowserEntry {
@@ -292,6 +354,7 @@ impl BrowserManager {
         apply_rect(&child, window, bounds);
         if visible {
             let _ = child.show();
+            attach_child_above(window, &child);
         }
 
         let info = BrowserPageInfo {
@@ -383,8 +446,11 @@ impl BrowserManager {
             if let Some(b) = bounds {
                 apply_rect(&wv, window, b);
             }
-            wv.show().map_err(|e| IdeError::internal(format!("show failed: {e}")))
+            wv.show().map_err(|e| IdeError::internal(format!("show failed: {e}")))?;
+            attach_child_above(window, &wv);
+            Ok(())
         } else {
+            detach_child(window, &wv);
             wv.hide().map_err(|e| IdeError::internal(format!("hide failed: {e}")))
         }
     }
@@ -402,8 +468,15 @@ impl BrowserManager {
         for (label, bounds) in items {
             if let Some(wv) = app.get_webview_window(&label) {
                 apply_rect(&wv, host, bounds);
+                attach_child_above(host, &wv);
             }
         }
+    }
+
+    /// Re-attaches every visible browser child window above `host` when `host` gains focus
+    /// (prevents AppKit from ordering the main window over detached browser child windows).
+    pub fn sync_host_focus(&self, host: &Window) {
+        self.sync_host_position(host);
     }
 
     pub fn close(&self, window: &Window, tab_id: &str) -> IdeResult<()> {
@@ -411,6 +484,7 @@ impl BrowserManager {
         let removed = self.entries.lock().remove(&key);
         if let Some(entry) = removed {
             if let Some(wv) = window.app_handle().get_webview_window(&entry.webview_label) {
+                detach_child(window, &wv);
                 #[cfg(target_os = "macos")]
                 if let Ok(ns_win) = wv.ns_window() {
                     self.native_hosts.lock().remove(&(ns_win as usize));
