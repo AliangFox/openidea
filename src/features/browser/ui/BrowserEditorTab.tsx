@@ -7,11 +7,11 @@
  * `requestAnimationFrame` + direct-child portal observation (no subtree
  * style/class MutationObserver) for silky-smooth 60fps interaction.
  */
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import clsx from "clsx";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
-import { Icon, IconButton } from "@/ui";
+import { Icon, IconButton, isPointerDragging, onPointerDragChange } from "@/ui";
 import { usePaneShown } from "@/ui/paneShown";
 import type { EditorInput } from "@/workbench/contributions";
 import { BrowserNavigation } from "../core/BrowserNavigation";
@@ -81,6 +81,9 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
 
   const [iframeTarget, setIframeTarget] = useState<{ revision: number; url: string } | null>(null);
   const [overlayBlocked, setOverlayBlocked] = useState(false);
+  // Yield the native webview while any pointer drag (tab reorder/split, tool window, splitter) is
+  // active so drop-zone overlays stay visible on top of the webpage backdrop and receive pointer events.
+  const pointerDragging = useSyncExternalStore(onPointerDragChange, isPointerDragging, () => false);
   const [backdrop, setBackdrop] = useState<string | null>(null);
   const [startDraft, setStartDraft] = useState("");
 
@@ -149,6 +152,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
   // rAF-throttled, deduplicated bounds & visibility sync for this tab only.
   const tabAttached = tab?.attached ?? false;
   const tabUrl = tab?.url;
+  const obscured = overlayBlocked || pointerDragging;
   useEffect(() => {
     if (!isTauri() || !tabAttached) return;
     lastSyncRef.current = null;
@@ -159,7 +163,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
       raf2 = 0;
       const bounds = readBounds();
       const shouldShow =
-        paneShown && !overlayBlocked && Boolean(tabUrl) && bounds !== null && document.visibilityState !== "hidden";
+        paneShown && !obscured && Boolean(tabUrl) && bounds !== null && document.visibilityState !== "hidden";
       const next = {
         visible: shouldShow,
         x: bounds?.x ?? 0,
@@ -176,7 +180,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
         return;
       }
       lastSyncRef.current = next;
-      const hidingForOverlay = !next.visible && overlayBlocked && paneShown && Boolean(tabUrl);
+      const hidingForOverlay = !next.visible && obscured && paneShown && Boolean(tabUrl);
       syncChainRef.current = syncChainRef.current.then(async () => {
         if (next.visible && bounds) {
           await call(commands.browserSetBounds(tabId, bounds)).catch(() => {});
@@ -185,10 +189,12 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
         } else {
           if (hidingForOverlay) {
             const shot = await call(commands.browserSnapshot(tabId)).catch(() => null);
+            if (lastSyncRef.current?.visible) return;
             if (shot) setBackdrop(shot);
           } else {
             setBackdrop(null);
           }
+          if (lastSyncRef.current?.visible) return;
           await call(commands.browserSetVisible(tabId, false)).catch(() => {});
         }
       });
@@ -216,7 +222,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
       window.removeEventListener("resize", schedule);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [tabId, tabAttached, tabUrl, paneShown, overlayBlocked, readBounds]);
+  }, [tabId, tabAttached, tabUrl, paneShown, obscured, readBounds]);
 
   const navigateTab = useCallback(
     async (currentTab: BrowserTab, rawInput: string) => {
@@ -249,7 +255,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
       }
 
       const bounds = readBounds() ?? { x: 0, y: 0, width: 600, height: 500 };
-      const visible = paneShown && !overlayBlocked;
+      const visible = paneShown && !obscured;
       try {
         if (currentTab.attached) {
           await call(commands.browserNavigate(currentTab.id, target.url));
@@ -279,7 +285,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
         }));
       }
     },
-    [overlayBlocked, paneShown, readBounds],
+    [obscured, paneShown, readBounds],
   );
 
   // Attach webview if this tab was opened with an initial URL (e.g. from sidebar, target="_blank", or MCP).
@@ -288,7 +294,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
     attachingRef.current = true;
     const url = tab.url;
     const bounds = readBounds() ?? { x: 0, y: 0, width: 600, height: 500 };
-    const visible = paneShown && !overlayBlocked;
+    const visible = paneShown && !obscured;
     let cancelled = false;
     void call(commands.browserOpen(tabId, url, bounds, visible))
       .then((info) => {
@@ -316,7 +322,7 @@ export function BrowserEditorTab({ input }: { input: EditorInput }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, tabId, paneShown, overlayBlocked, readBounds]);
+  }, [tab, tabId, paneShown, obscured, readBounds]);
 
   if (!tab) return null;
 

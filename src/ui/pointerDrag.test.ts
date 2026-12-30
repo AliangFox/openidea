@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { beginDrag, dropZoneAt, isOutsideWindow, startPointerDrag } from "./pointerDrag";
+import {
+  beginDrag,
+  dropZoneAt,
+  isOutsideWindow,
+  isPointerDragging,
+  onPointerDragChange,
+  startPointerDrag,
+} from "./pointerDrag";
 
 const platform = vi.hoisted(() => ({ pointerOverOtherWindow: vi.fn(async () => false) }));
 vi.mock("@/platform/dragOut", () => platform);
@@ -253,5 +260,21 @@ describe("beginDrag", () => {
     end();
     expect(document.documentElement.classList.length).toBe(0);
     text.remove();
+  });
+
+  it("notifies pointer-drag listeners on start/end and ignores duplicate end calls", () => {
+    const events: boolean[] = [];
+    const unsub = onPointerDragChange((dragging) => events.push(dragging));
+    expect(isPointerDragging()).toBe(false);
+    const end1 = beginDrag();
+    expect(isPointerDragging()).toBe(true);
+    const end2 = beginDrag();
+    end1();
+    end1();
+    expect(isPointerDragging()).toBe(true);
+    end2();
+    expect(isPointerDragging()).toBe(false);
+    expect(events).toEqual([true, false]);
+    unsub();
   });
 });

@@ -22,6 +22,8 @@ export {
   beginDrag,
   dragSession,
   dropZoneAt,
+  isPointerDragging,
+  onPointerDragChange,
   registerDropTarget,
   setDragRequiresAlt,
   startPointerDrag,

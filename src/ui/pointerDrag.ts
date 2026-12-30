@@ -161,6 +161,22 @@ export function dragSession(data: DragData): DragSession {
 /** Movement before a press becomes a drag, px. */
 const DRAG_THRESHOLD = 4;
 
+let activeDragCount = 0;
+const dragListeners = new Set<(dragging: boolean) => void>();
+
+/** Whether any pointer-driven drag (tab, split, tool window, file) is currently active. */
+export function isPointerDragging(): boolean {
+  return activeDragCount > 0;
+}
+
+/** Subscribes to pointer-drag start/end transitions so native overlays (e.g. built-in browser) can yield. */
+export function onPointerDragChange(listener: (dragging: boolean) => void): () => void {
+  dragListeners.add(listener);
+  return () => {
+    dragListeners.delete(listener);
+  };
+}
+
 /**
  * Marks a pointer drag as running until the returned function is called: no text
  * selection, and editable text out of hit testing. WebKit starts a selection in
@@ -172,7 +188,20 @@ export function beginDrag(cursor: "grabbing" | "default" = "grabbing"): () => vo
   const html = document.documentElement;
   html.classList.add(styles.dragging!);
   if (cursor === "default") html.classList.add(styles.defaultCursor!);
-  return () => html.classList.remove(styles.dragging!, styles.defaultCursor!);
+  activeDragCount += 1;
+  if (activeDragCount === 1) {
+    for (const listener of dragListeners) listener(true);
+  }
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    activeDragCount = Math.max(0, activeDragCount - 1);
+    if (activeDragCount === 0) {
+      html.classList.remove(styles.dragging!, styles.defaultCursor!);
+      for (const listener of dragListeners) listener(false);
+    }
+  };
 }
 
 /** Settings › Appearance › "Drag-and-drop with Alt pressed only" for tabs and stripe buttons. */
