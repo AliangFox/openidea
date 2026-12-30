@@ -124,6 +124,9 @@ pub enum McpUiRequest {
         #[serde(default)]
         #[specta(optional)]
         new_tab: Option<bool>,
+        #[serde(default)]
+        #[specta(type = Option<specta_typescript::Unknown>, optional)]
+        params: Option<serde_json::Value>,
     },
 }
 

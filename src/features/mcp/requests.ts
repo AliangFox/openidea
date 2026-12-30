@@ -138,6 +138,7 @@ export async function handleMcpRequest(
         tabId: request.tabId ?? null,
         url: request.url ?? null,
         newTab: request.newTab ?? false,
+        params: request.params ?? undefined,
         onResult: (value: string) => {
           result = value;
         },

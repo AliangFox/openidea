@@ -52,11 +52,22 @@ OpenIDEA's language-server tools over text search or plain-text replacement: use
 `optimize_imports` for type-safe edits; and `check_files` for fast incremental diagnostics after edits. \
 Language-server tools wait up to `timeout` for the server to load the project: when one times out, find the usages \
 with `search_text` and edit by hand, and after 3 timeouts in a row stop using them in this session.";
+/// Guidance steering agents to inspect and test web apps in OpenIDEA's built-in browser instead
+/// of launching an external system browser.
+const BROWSER_GUIDANCE: &str = " For reading web pages, verifying frontend changes, or running \
+automated UI tests, prefer OpenIDEA's built-in browser tools (`browser_list_tabs`, `browser_open_url`, \
+`browser_get_page`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select_option`, \
+`browser_press_key`, `browser_hover`, `browser_scroll`, `browser_wait`, `browser_evaluate`, \
+`browser_screenshot`, `browser_console`, `browser_network`, `browser_tabs`) instead of launching an \
+external browser. Call `browser_list_tabs` to see already-open tabs, `browser_snapshot` to inspect \
+interactive element refs (`e1`, `e2`, ...), and `browser_console` / `browser_network` to check for \
+runtime errors.";
 
 /// Which project serves the connection's folder: `{"root": "<path>"}`, or `{"root": null}`
 /// for none. The stdio bridge asks it to pick the IDE process for its folder.
 pub(crate) const SERVES_FOLDER: &str = "openidea/servesFolder";
 
+#[derive(Debug)]
 pub(crate) struct RpcError {
     code: i64,
     message: String,
@@ -254,7 +265,7 @@ impl ProjectSession<'_> {
             format!(
                 "Built-in OpenIDEA tools for {about}: they see the files as the IDE has them and, \
                  for a project open in a window, its editors.{workspace_guidance}{CODE_INSIGHT_GUIDANCE}\
-                 {WINDOW_GUIDANCE}{without_project}"
+                 {BROWSER_GUIDANCE}{WINDOW_GUIDANCE}{without_project}"
             ),
         )
     }
@@ -389,11 +400,21 @@ fn tool_result(outcome: Result<String, ToolCallError>) -> Result<Value, RpcError
         Err(ToolCallError::Failed(message)) => (message, true),
         Err(ToolCallError::UnknownTool(message)) => return Err(RpcError::new(INVALID_PARAMS, message)),
     };
-    let mut result = json!({ "content": [{ "type": "text", "text": text }], "isError": is_error });
-    if !is_error && let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(&text) {
-        result["structuredContent"] = value;
+    if !is_error && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&text) {
+        if let Some(Value::Array(content)) = obj.remove("__mcpContent") {
+            let mut result = json!({ "content": content, "isError": false });
+            if !obj.is_empty() {
+                result["structuredContent"] = Value::Object(obj);
+            }
+            return Ok(result);
+        }
+        return Ok(json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false,
+            "structuredContent": Value::Object(obj),
+        }));
     }
-    Ok(result)
+    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
 }
 
 /// The innermost open project containing a path.
@@ -465,5 +486,26 @@ mod tests {
         // Only a path below the root is below it.
         assert_eq!(resolve(&roots, &inner), Some(OpenRoot { root: inner.clone(), below: false }));
         assert_eq!(resolve(&roots, &inner.join("src")), Some(OpenRoot { root: inner.clone(), below: true }));
+    }
+
+    #[test]
+    fn tool_result_unpacks_mcp_image_content_blocks() {
+        let payload = json!({
+            "tabId": "tab-1",
+            "mimeType": "image/png",
+            "__mcpContent": [
+                { "type": "text", "text": "{\"tabId\":\"tab-1\"}" },
+                { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }
+            ]
+        })
+        .to_string();
+        let res = tool_result(Ok(payload)).unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["content"][0]["type"], "text");
+        assert_eq!(res["content"][1]["type"], "image");
+        assert_eq!(res["content"][1]["data"], "iVBORw0KGgo=");
+        assert_eq!(res["content"][1]["mimeType"], "image/png");
+        assert_eq!(res["structuredContent"]["tabId"], "tab-1");
+        assert!(res["structuredContent"].get("__mcpContent").is_none());
     }
 }

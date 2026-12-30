@@ -664,10 +664,14 @@ export const commands = {
 	assemblyProbe: (path: string) => typedError<boolean, IdeError>(__TAURI_INVOKE("assembly_probe", { path })),
 	/**  The types of the assembly at `path`. Cancel with `cancel_request(request)`. */
 	assemblyTypes: (request: RequestId, path: string) => typedError<AssemblyType[], IdeError>(__TAURI_INVOKE("assembly_types", { request, path })),
+	/**  Executes a built-in browser automation bridge action (`snapshot`, `click`, `fill`, etc.). */
+	browserBridgeAction: (tabId: string, method: string, argsJson: string) => typedError<string, IdeError>(__TAURI_INVOKE("browser_bridge_action", { tabId, method, argsJson })),
 	/**  Destroys a single browser tab's child webview. */
 	browserClose: (tabId: string) => typedError<null, IdeError>(__TAURI_INVOKE("browser_close", { tabId })),
 	/**  Destroys every browser child webview belonging to the calling window. */
 	browserCloseAll: () => typedError<null, IdeError>(__TAURI_INVOKE("browser_close_all")),
+	/**  Evaluates JavaScript (sync or async) in an open browser tab and returns a JSON string. */
+	browserEvaluate: (tabId: string, expression: string, timeoutMs: number | null) => typedError<string, IdeError>(__TAURI_INVOKE("browser_evaluate", { tabId, expression, timeoutMs })),
 	/**  Extracts text, selection, and metadata from an open browser tab on demand. */
 	browserExtractPage: (tabId: string) => typedError<BrowserPageContent, IdeError>(__TAURI_INVOKE("browser_extract_page", { tabId })),
 	/**  Navigates backward in the tab's native history. */
@@ -682,12 +686,18 @@ export const commands = {
 	browserPageInfo: (tabId: string) => typedError<BrowserPageInfo, IdeError>(__TAURI_INVOKE("browser_page_info", { tabId })),
 	/**  Reloads the tab's current document. */
 	browserReload: (tabId: string) => typedError<null, IdeError>(__TAURI_INVOKE("browser_reload", { tabId })),
+	/**  Captures a PNG viewport screenshot for AI agent inspection. */
+	browserScreenshot: (tabId: string) => typedError<BrowserScreenshot, IdeError>(__TAURI_INVOKE("browser_screenshot", { tabId })),
 	/**  Updates the child webview's logical bounds within the host window. */
 	browserSetBounds: (tabId: string, bounds: BrowserBounds) => typedError<null, IdeError>(__TAURI_INVOKE("browser_set_bounds", { tabId, bounds })),
 	/**  Shows or hides the child webview without destroying its page state. */
 	browserSetVisible: (tabId: string, visible: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("browser_set_visible", { tabId, visible })),
 	/**  Captures a viewport JPEG data URL used as a backdrop while an IDE overlay covers the browser. */
 	browserSnapshot: (tabId: string) => typedError<string | null, IdeError>(__TAURI_INVOKE("browser_snapshot", { tabId })),
+	/**  Polls a DOM/text/URL wait condition in an open browser tab until matched or timed out. */
+	browserWaitFor: (tabId: string, argsJson: string, timeoutMs: number | null) => typedError<string, IdeError>(__TAURI_INVOKE("browser_wait_for", { tabId, argsJson, timeoutMs })),
+	/**  Waits for an in-flight navigation on `tab_id` to settle. */
+	browserWaitForLoad: (tabId: string, timeoutMs: number | null) => typedError<BrowserPageInfo, IdeError>(__TAURI_INVOKE("browser_wait_for_load", { tabId, timeoutMs })),
 	/**
 	 *  Build › Recompile: compiles one Java source file with `javac`, streaming the
 	 *  console and messages on `on_event`; cancellable with `cancel_request(request)`.
@@ -8744,6 +8754,15 @@ export type BrowserPageInfo = {
 	url: string,
 	title: string,
 	loading: boolean,
+};
+
+/**  Captured viewport screenshot returned to AI agents or diagnostics. */
+export type BrowserScreenshot = {
+	tabId: string,
+	url: string,
+	title: string,
+	mimeType: string,
+	dataBase64: string,
 };
 
 export type BuildEvent = 
@@ -18415,7 +18434,7 @@ preview?: boolean | null } | { type: "agentRun"; name: string; command: string; 
 /**  Flushes the editor's pending breakpoint syncs before an agent reads the backend list. */
 { type: "flushBreakpoints" } | 
 /**  Built-in browser agent tool request routed to the calling window. */
-{ type: "browserAction"; action: string; tabId?: string | null; url?: string | null; newTab?: boolean | null };
+{ type: "browserAction"; action: string; tabId?: string | null; url?: string | null; newTab?: boolean | null; params?: unknown | null };
 
 export type MdxExecutionPolicy = "ask" | "trusted" | "off";
 

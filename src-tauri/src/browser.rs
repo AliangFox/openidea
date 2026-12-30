@@ -17,6 +17,9 @@ use tauri::{LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WebviewWindo
 /// Maximum accepted address length (matches deepseek-harness `MAX_BROWSER_URL_LENGTH`).
 pub const MAX_BROWSER_URL_LENGTH: usize = 16 * 1024;
 
+/// Page-side automation, console, and network capture bridge injected into every built-in browser tab.
+const BRIDGE_SCRIPT: &str = include_str!("browser_bridge.js");
+
 /// Logical pixel rectangle of the browser viewport inside its host window.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +50,17 @@ pub struct BrowserPageContent {
     pub text: String,
     pub selection: String,
     pub html_length: u32,
+}
+
+/// Captured viewport screenshot returned to AI agents or diagnostics.
+#[derive(Clone, Debug, Deserialize, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserScreenshot {
+    pub tab_id: String,
+    pub url: String,
+    pub title: String,
+    pub mime_type: String,
+    pub data_base64: String,
 }
 
 struct BrowserEntry {
@@ -189,6 +203,7 @@ impl BrowserManager {
 
         let (pos, size) = screen_rect_for(window, bounds);
         let mut builder = WebviewWindowBuilder::new(app, &wv_label, WebviewUrl::External(parsed))
+            .initialization_script(BRIDGE_SCRIPT)
             .decorations(false)
             .shadow(false)
             .skip_taskbar(true)
@@ -453,6 +468,163 @@ impl BrowserManager {
         let wv = self.get_webview(window, tab_id)?;
         snapshot_webview(&wv).await
     }
+
+    /// Captures a PNG viewport screenshot for AI agent visual verification.
+    pub async fn capture_screenshot(&self, window: &Window, tab_id: &str) -> IdeResult<BrowserScreenshot> {
+        let info = self.page_info(window, tab_id)?;
+        let wv = self.get_webview(window, tab_id)?;
+        let data_base64 = screenshot_webview_png(&wv).await?;
+        Ok(BrowserScreenshot {
+            tab_id: info.tab_id,
+            url: info.url,
+            title: info.title,
+            mime_type: "image/png".into(),
+            data_base64,
+        })
+    }
+
+    /// Waits for an in-flight navigation on `tab_id` to finish loading (or until `timeout_ms`).
+    pub async fn wait_for_load(
+        &self,
+        window: &Window,
+        tab_id: &str,
+        timeout_ms: Option<u32>,
+    ) -> IdeResult<BrowserPageInfo> {
+        let limit = std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(15_000).clamp(200, 30_000)));
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let info = self.page_info(window, tab_id)?;
+            if !info.loading || tokio::time::Instant::now() >= deadline {
+                return Ok(info);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Runs a built-in automation bridge method (`getPage`, `snapshot`, `click`, `fill`,
+    /// `selectOption`, `pressKey`, `hover`, `scroll`, `getConsole`, `getNetwork`, `checkWait`).
+    pub async fn bridge_call(
+        &self,
+        window: &Window,
+        tab_id: &str,
+        method: &str,
+        args: serde_json::Value,
+    ) -> IdeResult<String> {
+        let wv = self.get_webview(window, tab_id)?;
+        call_bridge_method(&wv, method, &args, std::time::Duration::from_secs(10)).await
+    }
+
+    /// Evaluates JavaScript (sync expression or async/Promise) in `tab_id` and returns JSON.
+    pub async fn evaluate_js(
+        &self,
+        window: &Window,
+        tab_id: &str,
+        expression: &str,
+        timeout_ms: Option<u32>,
+    ) -> IdeResult<String> {
+        let wv = self.get_webview(window, tab_id)?;
+        let limit = std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(10_000).clamp(500, 30_000)));
+        let deadline = tokio::time::Instant::now() + limit;
+        let token = uuid::Uuid::new_v4().to_string();
+
+        #[derive(Deserialize)]
+        struct EvalStep {
+            done: bool,
+            #[serde(default)]
+            ok: bool,
+            #[serde(default)]
+            value: serde_json::Value,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let start_raw = call_bridge_method(
+            &wv,
+            "startEval",
+            &serde_json::json!([token, expression]),
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
+        let mut step: EvalStep =
+            serde_json::from_str(&start_raw).map_err(|e| IdeError::internal(format!("Invalid eval response: {e}")))?;
+
+        while !step.done {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(IdeError::internal(format!(
+                    "Timed out after {}ms waiting for browser_evaluate result",
+                    limit.as_millis()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let poll_raw =
+                call_bridge_method(&wv, "pollEval", &serde_json::json!([token]), std::time::Duration::from_secs(5))
+                    .await?;
+            step = serde_json::from_str(&poll_raw)
+                .map_err(|e| IdeError::internal(format!("Invalid eval poll response: {e}")))?;
+        }
+
+        if !step.ok {
+            return Err(IdeError::invalid(step.error.unwrap_or_else(|| "JavaScript evaluation failed".into())));
+        }
+        let info = self.page_info(window, tab_id)?;
+        Ok(serde_json::json!({
+            "tabId": info.tab_id,
+            "url": info.url,
+            "title": info.title,
+            "value": step.value,
+        })
+        .to_string())
+    }
+
+    /// Polls a page condition (`selector`, `text`, `gone`, `urlContains`, or document `load`).
+    pub async fn wait_for(
+        &self,
+        window: &Window,
+        tab_id: &str,
+        args: serde_json::Value,
+        timeout_ms: Option<u32>,
+    ) -> IdeResult<String> {
+        let wv = self.get_webview(window, tab_id)?;
+        let limit = std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(10_000).clamp(200, 30_000)));
+        let deadline = tokio::time::Instant::now() + limit;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WaitCheck {
+            matched: bool,
+            url: String,
+            title: String,
+            ready_state: String,
+        }
+
+        let mut last: Option<WaitCheck> = None;
+        loop {
+            if let Ok(raw) = call_bridge_method(&wv, "checkWait", &args, std::time::Duration::from_secs(5)).await
+                && let Ok(check) = serde_json::from_str::<WaitCheck>(&raw)
+            {
+                if check.matched {
+                    return Ok(serde_json::json!({
+                        "matched": true,
+                        "tabId": tab_id,
+                        "url": check.url,
+                        "title": check.title,
+                        "readyState": check.ready_state,
+                    })
+                    .to_string());
+                }
+                last = Some(check);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let detail =
+                    last.map(|c| format!(" (url={}, readyState={})", c.url, c.ready_state)).unwrap_or_default();
+                return Err(IdeError::internal(format!(
+                    "Timed out after {}ms waiting for condition{detail}",
+                    limit.as_millis()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -515,10 +687,13 @@ fn install_macos_shortcut_monitor(app: tauri::AppHandle, sink: SharedSink) {
 }
 
 #[cfg(target_os = "macos")]
-async fn snapshot_webview(wv: &WebviewWindow) -> IdeResult<Option<String>> {
-    use base64::Engine as _;
+async fn capture_webview_bytes(
+    wv: &WebviewWindow,
+    file_type: objc2_app_kit::NSBitmapImageFileType,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
     use block2::RcBlock;
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+    use objc2_app_kit::{NSBitmapImageRep, NSImage};
     use objc2_foundation::{NSDictionary, NSError};
     use objc2_web_kit::WKWebView;
     use std::ptr::NonNull;
@@ -549,7 +724,7 @@ async fn snapshot_webview(wv: &WebviewWindow) -> IdeResult<Option<String>> {
                         .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
                         .and_then(|bmp| {
                             let props = NSDictionary::new();
-                            bmp.representationUsingType_properties(NSBitmapImageFileType::JPEG, &props)
+                            bmp.representationUsingType_properties(file_type, &props)
                         })
                         .map(|data| data.to_vec())
                 };
@@ -563,10 +738,20 @@ async fn snapshot_webview(wv: &WebviewWindow) -> IdeResult<Option<String>> {
         })
         .is_err()
     {
-        return Ok(None);
+        return None;
     }
 
-    let Ok(Ok(Some(bytes))) = tokio::time::timeout(std::time::Duration::from_millis(450), rx).await else {
+    tokio::time::timeout(timeout, rx).await.ok()?.ok()?
+}
+
+#[cfg(target_os = "macos")]
+async fn snapshot_webview(wv: &WebviewWindow) -> IdeResult<Option<String>> {
+    use base64::Engine as _;
+    use objc2_app_kit::NSBitmapImageFileType;
+
+    let Some(bytes) =
+        capture_webview_bytes(wv, NSBitmapImageFileType::JPEG, std::time::Duration::from_millis(450)).await
+    else {
         return Ok(None);
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -579,26 +764,29 @@ async fn snapshot_webview(_wv: &WebviewWindow) -> IdeResult<Option<String>> {
 }
 
 #[cfg(target_os = "macos")]
-async fn extract_page_from_webview(wv: &WebviewWindow, info: BrowserPageInfo) -> IdeResult<BrowserPageContent> {
+async fn screenshot_webview_png(wv: &WebviewWindow) -> IdeResult<String> {
+    use base64::Engine as _;
+    use objc2_app_kit::NSBitmapImageFileType;
+
+    let bytes = capture_webview_bytes(wv, NSBitmapImageFileType::PNG, std::time::Duration::from_secs(3))
+        .await
+        .ok_or_else(|| IdeError::internal("Failed to capture browser viewport screenshot"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn screenshot_webview_png(_wv: &WebviewWindow) -> IdeResult<String> {
+    Err(IdeError::unavailable("Browser viewport screenshot is currently supported on macOS"))
+}
+
+#[cfg(target_os = "macos")]
+async fn eval_js_raw(wv: &WebviewWindow, script: String, timeout: std::time::Duration) -> IdeResult<String> {
     use block2::RcBlock;
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSError, NSString};
     use objc2_web_kit::WKWebView;
     use std::ptr::NonNull;
     use tokio::sync::oneshot;
-
-    const EXTRACT_SCRIPT: &str = r#"(() => {
-      const text = (document.body?.innerText || "").slice(0, 65536);
-      const selection = (window.getSelection?.()?.toString() || "").slice(0, 8192);
-      const htmlLength = document.documentElement?.outerHTML?.length || 0;
-      return JSON.stringify({
-        url: window.location.href,
-        title: document.title || "",
-        text,
-        selection,
-        htmlLength
-      });
-    })()"#;
 
     let (tx, rx) = oneshot::channel::<Result<String, String>>();
     let tx = std::sync::Arc::new(Mutex::new(Some(tx)));
@@ -611,7 +799,7 @@ async fn extract_page_from_webview(wv: &WebviewWindow, info: BrowserPageInfo) ->
             }
             return;
         }
-        let js = NSString::from_str(EXTRACT_SCRIPT);
+        let js = NSString::from_str(&script);
         let tx_cb = tx.clone();
         let handler = RcBlock::new(move |val: *mut AnyObject, err: *mut NSError| {
             let Some(sender) = tx_cb.lock().take() else { return };
@@ -635,12 +823,87 @@ async fn extract_page_from_webview(wv: &WebviewWindow, info: BrowserPageInfo) ->
     })
     .map_err(|e| IdeError::internal(format!("with_webview failed: {e}")))?;
 
-    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+    tokio::time::timeout(timeout, rx)
         .await
-        .map_err(|_| IdeError::internal("Timed out extracting browser page content"))?
-        .map_err(|_| IdeError::internal("Browser page extraction channel closed"))?
-        .map_err(IdeError::internal)?;
+        .map_err(|_| IdeError::internal("Timed out evaluating JavaScript in built-in browser"))?
+        .map_err(|_| IdeError::internal("Browser JavaScript evaluation channel closed"))?
+        .map_err(IdeError::internal)
+}
 
+#[cfg(not(target_os = "macos"))]
+async fn eval_js_raw(_wv: &WebviewWindow, _script: String, _timeout: std::time::Duration) -> IdeResult<String> {
+    Err(IdeError::unavailable("Built-in browser automation is currently supported on macOS"))
+}
+
+async fn call_bridge_method(
+    wv: &WebviewWindow,
+    method: &str,
+    args: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> IdeResult<String> {
+    const ALLOWED_METHODS: &[&str] = &[
+        "getPage",
+        "snapshot",
+        "click",
+        "fill",
+        "selectOption",
+        "pressKey",
+        "hover",
+        "scroll",
+        "checkWait",
+        "getConsole",
+        "getNetwork",
+        "startEval",
+        "pollEval",
+    ];
+    if !ALLOWED_METHODS.contains(&method) {
+        return Err(IdeError::invalid(format!("Unsupported browser bridge method: {method}")));
+    }
+    let method_json =
+        serde_json::to_string(method).map_err(|e| IdeError::internal(format!("Failed to encode method: {e}")))?;
+    let args_json =
+        serde_json::to_string(args).map_err(|e| IdeError::internal(format!("Failed to encode args: {e}")))?;
+    let spread = matches!(method, "startEval" | "pollEval");
+    let invoke = if spread {
+        format!("api[{method_json}](...({args_json}))")
+    } else {
+        format!("api[{method_json}]({args_json})")
+    };
+    let script = format!(
+        r#"(() => {{
+  try {{
+    if (!window.__openideaBrowser) {{
+      {BRIDGE_SCRIPT}
+    }}
+    const api = window.__openideaBrowser;
+    const result = {invoke};
+    return JSON.stringify({{ ok: true, result }});
+  }} catch (e) {{
+    return JSON.stringify({{ ok: false, error: e && e.message ? String(e.message) : String(e) }});
+  }}
+}})()"#
+    );
+
+    let raw = eval_js_raw(wv, script, timeout).await?;
+    #[derive(Deserialize)]
+    struct BridgeResponse {
+        ok: bool,
+        #[serde(default)]
+        result: serde_json::Value,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let parsed: BridgeResponse =
+        serde_json::from_str(&raw).map_err(|e| IdeError::internal(format!("Invalid browser bridge payload: {e}")))?;
+    if !parsed.ok {
+        return Err(IdeError::invalid(parsed.error.unwrap_or_else(|| "Browser action failed".into())));
+    }
+    serde_json::to_string(&parsed.result).map_err(|e| IdeError::internal(format!("Failed to encode result: {e}")))
+}
+
+#[cfg(target_os = "macos")]
+async fn extract_page_from_webview(wv: &WebviewWindow, info: BrowserPageInfo) -> IdeResult<BrowserPageContent> {
+    let raw = call_bridge_method(wv, "getPage", &serde_json::json!({}), std::time::Duration::from_secs(5)).await?;
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Extracted {

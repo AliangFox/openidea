@@ -1,6 +1,6 @@
 //! Desktop-only commands for the opt-in built-in browser (Tauri 2 child webviews).
 
-use crate::browser::{BrowserBounds, BrowserPageContent, BrowserPageInfo};
+use crate::browser::{BrowserBounds, BrowserPageContent, BrowserPageInfo, BrowserScreenshot};
 use crate::state::AppState;
 use ide_command::desktop_command;
 use ide_core::IdeResult;
@@ -133,9 +133,82 @@ pub async fn browser_snapshot(window: Window, state: State<'_, AppState>, tab_id
     state.browser.snapshot(&window, &tab_id).await
 }
 
+/// Captures a PNG viewport screenshot for AI agent inspection.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_screenshot(
+    window: Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> IdeResult<BrowserScreenshot> {
+    state.browser.capture_screenshot(&window, &tab_id).await
+}
+
+/// Waits for an in-flight navigation on `tab_id` to settle.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_wait_for_load(
+    window: Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+    timeout_ms: Option<u32>,
+) -> IdeResult<BrowserPageInfo> {
+    state.browser.wait_for_load(&window, &tab_id, timeout_ms).await
+}
+
+/// Executes a built-in browser automation bridge action (`snapshot`, `click`, `fill`, etc.).
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_bridge_action(
+    window: Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+    method: String,
+    args_json: String,
+) -> IdeResult<String> {
+    let args: serde_json::Value = serde_json::from_str(&args_json)
+        .map_err(|e| ide_core::IdeError::invalid(format!("Invalid browser action args JSON: {e}")))?;
+    state.browser.bridge_call(&window, &tab_id, &method, args).await
+}
+
+/// Evaluates JavaScript (sync or async) in an open browser tab and returns a JSON string.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_evaluate(
+    window: Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+    expression: String,
+    timeout_ms: Option<u32>,
+) -> IdeResult<String> {
+    state.browser.evaluate_js(&window, &tab_id, &expression, timeout_ms).await
+}
+
+/// Polls a DOM/text/URL wait condition in an open browser tab until matched or timed out.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_wait_for(
+    window: Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+    args_json: String,
+    timeout_ms: Option<u32>,
+) -> IdeResult<String> {
+    let args: serde_json::Value = serde_json::from_str(&args_json)
+        .map_err(|e| ide_core::IdeError::invalid(format!("Invalid wait args JSON: {e}")))?;
+    state.browser.wait_for(&window, &tab_id, args, timeout_ms).await
+}
+
 ide_command::desktop_domain!(
+    browser_bridge_action,
     browser_close,
     browser_close_all,
+    browser_evaluate,
     browser_extract_page,
     browser_go_back,
     browser_go_forward,
@@ -143,7 +216,10 @@ ide_command::desktop_domain!(
     browser_open,
     browser_page_info,
     browser_reload,
+    browser_screenshot,
     browser_set_bounds,
     browser_set_visible,
-    browser_snapshot
+    browser_snapshot,
+    browser_wait_for,
+    browser_wait_for_load
 );
